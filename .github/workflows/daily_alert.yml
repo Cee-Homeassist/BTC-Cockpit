@@ -1,0 +1,67 @@
+name: Taegliches Bitcoin Markttechnik Cockpit
+
+on:
+  schedule:
+    - cron: '2 7 * * *'   # 07:02 UTC = 09:02 MESZ (Sommerzeit)
+    - cron: '2 8 * * *'   # 08:02 UTC = 09:02 MEZ (Winterzeit)
+  workflow_dispatch:      # Manueller Test jederzeit per Klick
+
+permissions:
+  contents: write
+
+jobs:
+  run-cockpit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Pruefe 09:00 Uhr DE (Sommer-/Winterzeit)
+        id: tz_check
+        run: |
+          python3 - << 'EOF'
+          import os, datetime as dt
+          from zoneinfo import ZoneInfo
+          hr = dt.datetime.now(ZoneInfo("Europe/Berlin")).hour
+          ev = os.environ.get("GITHUB_EVENT_NAME", "")
+          run_now = "true" if (ev == "workflow_dispatch" or hr == 9) else "false"
+          print(f"Event={ev}, Berlin-Stunde={hr} -> run={run_now}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"run={run_now}\n")
+          EOF
+
+      - name: Python 3.11 einrichten
+        if: steps.tz_check.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Pakete installieren
+        if: steps.tz_check.outputs.run == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Cockpit berechnen & Push senden
+        if: steps.tz_check.outputs.run == 'true'
+        env:
+          BTC_OUTPUT_DIR: docs
+          BTC_PAGES_INDEX: "1"
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          ALERT_MODE: daily_summary
+          COCKPIT_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+        run: python3 bitcoin_markttechnik_colab.py
+
+      - name: HTML-Cockpit fuer GitHub Pages speichern
+        if: steps.tz_check.outputs.run == 'true'
+        run: |
+          touch docs/.nojekyll
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/index.html docs/.nojekyll
+          if ! git diff --staged --quiet; then
+            git commit -m "Update Bitcoin Cockpit ($(date +'%Y-%m-%d'))"
+            git pull --rebase || true
+            git push
+          else
+            echo "Keine Aenderung an docs/index.html"
+          fi
