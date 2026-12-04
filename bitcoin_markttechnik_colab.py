@@ -762,6 +762,26 @@ def plot_history_comparison(results: list[tuple[str, dict, str]], save_path: str
     plt.close(fig)
 
 
+def _save_app_icon_png(save_path: str) -> str:
+    from matplotlib.patches import Circle, Rectangle
+    fig = plt.figure(figsize=(1.8, 1.8), dpi=100)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 100)
+    ax.axis("off")
+    ax.add_patch(Rectangle((0, 0), 100, 100, facecolor="#0f172a", edgecolor="none"))
+    ax.plot([12, 32, 46, 70, 88], [26, 40, 32, 64, 84], color="#22c55e", lw=5.5, solid_capstyle="round", alpha=0.45, zorder=1)
+    ax.add_patch(Circle((50, 55), 27, facecolor="#f7931a", edgecolor="#fbbf24", lw=2.2, zorder=2))
+    ax.text(50.2, 54.0, "B", color="#ffffff", fontsize=34, fontweight="bold", family="DejaVu Sans", ha="center", va="center", zorder=4)
+    for x_bar in (47.2, 52.0):
+        ax.plot([x_bar, x_bar], [41.5, 68.5], color="#ffffff", lw=2.6, solid_capstyle="round", zorder=3)
+    ax.text(50, 14, "BTC PRO", color="#f8fafc", fontsize=9.5, fontweight="bold", family="DejaVu Sans", ha="center", va="center", zorder=4)
+    fig.savefig(save_path, dpi=100)
+    plt.close(fig)
+    with open(save_path, "rb") as f:
+        return base64.b64encode(f.read()).decode("ascii")
+
+
 def render_cockpit_html(
     active_res: dict,
     all_results: list[tuple[str, dict, str]],
@@ -771,6 +791,7 @@ def render_cockpit_html(
     start_iso: str,
     elapsed_s: float,
     check_label: str = "00:00 UTC (01:00 MEZ)",
+    show_reload: bool = False,
 ) -> str:
     last = m.iloc[-1]
     c_now = float(last["Close"])
@@ -1010,13 +1031,18 @@ def render_cockpit_html(
 
     w_lbl = "🟢 +1 (Aufwärts)" if w_tr == 1 else ("🔴 -1 (Abwärts)" if w_tr == -1 else "⚪ 0")
     d_lbl = "🟢 +1 (Aufwärts)" if d_tr == 1 else ("🔴 -1 (Abwärts)" if d_tr == -1 else "⚪ 0")
+    reload_btn = (
+        "<button type='button' onclick=\"window.location.href=window.location.pathname+'?t='+Date.now();\" "
+        "style='background:rgba(255,255,255,0.16);color:#ffffff;border:1px solid rgba(255,255,255,0.28);"
+        "padding:5px 11px;border-radius:999px;font-size:11.5px;font-weight:700;cursor:pointer;'>🔄 Aktualisieren</button>"
+    ) if show_reload else ""
 
     return (
         "<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:1240px;margin:0 auto;color:#0f172a;\">"
         "<div style='background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);color:#ffffff;padding:16px 20px;border-radius:10px;margin-bottom:14px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;'>"
         "<div><div style='font-size:18px;font-weight:800;'>📡 BITCOIN MARKTTECHNIK PRO — LIVE-SIGNAL-COCKPIT</div>"
         f"<div style='font-size:12px;color:#cbd5e1;margin-top:3px;'>Letzter Check-Schluss: <b>{last_date_de} · {check_label}</b> · BTC-EUR: <b>{_eur_de(c_now, 2)}</b> · ATR14: <b>{_eur_de(atr14, 0)}</b> · Shadow-Start: <b>{start_de}</b></div></div>"
-        f"<div style='font-size:11.5px;background:rgba(255,255,255,0.12);padding:5px 11px;border-radius:999px;'>W1: {w_lbl} · D1: {d_lbl} ({d_ph}) · {_fmt_de(elapsed_s, 1)}s</div></div>"
+        f"<div style='display:flex;flex-wrap:wrap;align-items:center;gap:8px;'><div style='font-size:11.5px;background:rgba(255,255,255,0.12);padding:5px 11px;border-radius:999px;'>W1: {w_lbl} · D1: {d_lbl} ({d_ph}) · {_fmt_de(elapsed_s, 1)}s</div>{reload_btn}</div></div>"
         f"<div style='background:{sig_bg};border:2px solid {sig_border};border-radius:10px;padding:16px 18px;margin-bottom:14px;'>"
         f"<div style='font-size:18.5px;font-weight:900;color:{sig_fg};'>{sig_icon} AKTUELLES SIGNAL: {_html.escape(sig_title)}</div>"
         f"<div style='font-size:13px;color:{sig_fg};margin-top:5px;'>{_html.escape(sig_sub)}</div></div>"
@@ -1191,13 +1217,37 @@ def run_bitcoin_cockpit() -> dict:
     plot_history_comparison(all_results, hist_chart_path)
 
     elapsed_s = time.time() - t0
-    html_body = render_cockpit_html(active_res, all_results, m, live_chart_path, hist_chart_path, start_iso, elapsed_s, check_label=check_label)
+    html_body = render_cockpit_html(
+        active_res, all_results, m, live_chart_path, hist_chart_path,
+        start_iso, elapsed_s, check_label=check_label, show_reload=(export_html and not in_notebook),
+    )
 
     if EXPORT_CSV:
         active_res["trades_df"].to_csv(os.path.join(out_dir, "bitcoin_pro_trades.csv"), index=False)
     if export_html:
+        icon_path = os.path.join(out_dir if pages_index else chart_dir, "apple-touch-icon.png")
+        icon_b64 = _save_app_icon_png(icon_path)
+        apple_icon_href = "apple-touch-icon.png" if pages_index else f"data:image/png;base64,{icon_b64}"
+        head_tags = (
+            "<meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>"
+            "<meta name='apple-mobile-web-app-capable' content='yes'>"
+            "<meta name='mobile-web-app-capable' content='yes'>"
+            "<meta name='apple-mobile-web-app-status-bar-style' content='default'>"
+            "<meta name='apple-mobile-web-app-title' content='BTC Cockpit'>"
+            "<meta name='theme-color' content='#0f172a'>"
+            "<meta http-equiv='Cache-Control' content='no-cache, no-store, must-revalidate'>"
+            "<meta http-equiv='Pragma' content='no-cache'>"
+            "<meta http-equiv='Expires' content='0'>"
+            f"<link rel='apple-touch-icon' sizes='180x180' href='{apple_icon_href}'>"
+            f"<link rel='icon' type='image/png' href='data:image/png;base64,{icon_b64}'>"
+            "<title>BTC Cockpit · Markttechnik Pro</title>"
+        )
         with open(html_path, "w", encoding="utf-8") as fp:
-            fp.write(f"<!DOCTYPE html><html lang='de'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Bitcoin Markttechnik Pro</title></head><body style='background:#f1f5f9;margin:0;padding:18px;'>{html_body}</body></html>")
+            fp.write(
+                f"<!DOCTYPE html><html lang='de'><head>{head_tags}</head>"
+                f"<body style='background:#f1f5f9;margin:0;padding:max(14px,env(safe-area-inset-top)) 14px max(18px,env(safe-area-inset-bottom)) 14px;'>{html_body}</body></html>"
+            )
 
     if in_notebook:
         from IPython.display import clear_output, display, HTML
