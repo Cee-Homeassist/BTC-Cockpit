@@ -2,8 +2,17 @@ name: Taegliches Bitcoin Markttechnik Cockpit
 
 on:
   schedule:
-    - cron: '15 * * * *'   # Stuendlich zur Minute :15 (09:15 Nachricht, sonst nur Cockpit-Update)
-  workflow_dispatch:       # Manueller Test jederzeit per Klick
+    - cron: '19 * * * *'   # GitHub-Backup-Zeitplan (krumme Minute :19)
+  workflow_dispatch:
+    inputs:
+      force_push:
+        description: 'Push sofort erzwingen (Test)?'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
 
 permissions:
   contents: write
@@ -17,6 +26,8 @@ jobs:
 
       - name: Pruefe ob heute 09:00-Uhr-Push faellig ist
         id: push_check
+        env:
+          FORCE_PUSH: ${{ inputs.force_push }}
         run: |
           python3 - << 'EOF'
           import os, datetime as dt
@@ -24,16 +35,17 @@ jobs:
           de = dt.datetime.now(ZoneInfo("Europe/Berlin"))
           today_str = de.strftime("%Y-%m-%d")
           ev = os.environ.get("GITHUB_EVENT_NAME", "")
+          force_push = os.environ.get("FORCE_PUSH", "").strip().lower() == "true"
           last_file = "docs/last_push.txt"
           last_sent = ""
           if os.path.exists(last_file):
               with open(last_file, "r", encoding="utf-8") as f:
                   last_sent = f.read().strip()
 
-          # Push genau 1x taeglich beim ersten Lauf ab 09:00 Uhr DE (oder bei manuellem Test)
-          send_push = (ev == "workflow_dispatch") or (de.hour >= 9 and last_sent != today_str)
+          # Push bei manuellem Test (force_push=true) ODER 1x taeglich ab 09:00 Uhr DE
+          send_push = force_push or (de.hour >= 9 and last_sent != today_str)
           skip_ntfy = "0" if send_push else "1"
-          print(f"Event={ev}, Berlin={de.strftime('%Y-%m-%d %H:%M')}, last_sent={last_sent} -> send_push={send_push}")
+          print(f"Event={ev}, force_push={force_push}, Berlin={de.strftime('%Y-%m-%d %H:%M')}, last_sent={last_sent} -> send_push={send_push}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"skip_ntfy={skip_ntfy}\n")
               f.write(f"today_str={today_str}\n")
