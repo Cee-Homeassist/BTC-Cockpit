@@ -92,6 +92,9 @@ def _pct_de(val: float, decimals: int = 1, plus: bool = False) -> str:
     return f"{_fmt_de(val, decimals=decimals, plus=plus)}%"
 
 
+_LIVE_QUOTE_CACHE: dict[str, tuple[float, str]] = {}
+
+
 def _parse_check_hour_de(raw: str) -> Optional[int]:
     s = (raw or "").strip()
     if s.startswith("00:00 UTC"):
@@ -118,6 +121,12 @@ def fetch_yahoo_crypto_for_check_time(
             r = requests.get(url_1h, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
             if r.status_code == 200:
                 js = r.json()["chart"]["result"][0]
+                meta_1h = js.get("meta", {})
+                rm_px = meta_1h.get("regularMarketPrice")
+                rm_ts = meta_1h.get("regularMarketTime")
+                if rm_px is not None and rm_ts is not None:
+                    t_live_de = pd.to_datetime(int(rm_ts), unit="s", utc=True).tz_convert("Europe/Berlin").strftime("%d.%m.%Y, %H:%M Uhr")
+                    _LIVE_QUOTE_CACHE[symbol] = (float(rm_px), t_live_de)
                 q = js["indicators"]["quote"][0]
                 df_1h = pd.DataFrame({
                     "dt_utc": pd.to_datetime(js["timestamp"], unit="s", utc=True),
@@ -176,6 +185,11 @@ def fetch_yahoo_crypto(symbol: str, start_fetch: str, ignore_open_intraday: bool
                 js = r.json()["chart"]["result"][0]
                 meta = js["meta"]
                 cur = meta.get("currency", "EUR")
+                rm_px = meta.get("regularMarketPrice")
+                rm_ts = meta.get("regularMarketTime")
+                if rm_px is not None and rm_ts is not None and symbol not in _LIVE_QUOTE_CACHE:
+                    t_live_de = pd.to_datetime(int(rm_ts), unit="s", utc=True).tz_convert("Europe/Berlin").strftime("%d.%m.%Y, %H:%M Uhr")
+                    _LIVE_QUOTE_CACHE[symbol] = (float(rm_px), t_live_de)
                 ts = js.get("timestamp", [])
                 q = js["indicators"]["quote"][0]
                 ex_tz = meta.get("exchangeTimezoneName") or "UTC"
@@ -1037,11 +1051,16 @@ def render_cockpit_html(
         "padding:5px 11px;border-radius:999px;font-size:11.5px;font-weight:700;cursor:pointer;'>🔄 Aktualisieren</button>"
     ) if show_reload else ""
 
+    live_q = _LIVE_QUOTE_CACHE.get(SYMBOL)
+    live_info_html = (
+        f" · Live-Kurs ({live_q[1]}): <b>{_eur_de(live_q[0], 2)}</b>"
+    ) if live_q else ""
+
     return (
         "<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:1240px;margin:0 auto;color:#0f172a;\">"
         "<div style='background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);color:#ffffff;padding:16px 20px;border-radius:10px;margin-bottom:14px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;'>"
         "<div><div style='font-size:18px;font-weight:800;'>📡 BITCOIN MARKTTECHNIK PRO — LIVE-SIGNAL-COCKPIT</div>"
-        f"<div style='font-size:12px;color:#cbd5e1;margin-top:3px;'>Letzter Check-Schluss: <b>{last_date_de} · {check_label}</b> · BTC-EUR: <b>{_eur_de(c_now, 2)}</b> · ATR14: <b>{_eur_de(atr14, 0)}</b> · Shadow-Start: <b>{start_de}</b></div></div>"
+        f"<div style='font-size:12px;color:#cbd5e1;margin-top:3px;'>Signal-Schluss: <b>{last_date_de} · {check_label} ({_eur_de(c_now, 2)})</b>{live_info_html} · ATR14: <b>{_eur_de(atr14, 0)}</b> · Start: <b>{start_de}</b></div></div>"
         f"<div style='display:flex;flex-wrap:wrap;align-items:center;gap:8px;'><div style='font-size:11.5px;background:rgba(255,255,255,0.12);padding:5px 11px;border-radius:999px;'>W1: {w_lbl} · D1: {d_lbl} ({d_ph}) · {_fmt_de(elapsed_s, 1)}s</div>{reload_btn}</div></div>"
         f"<div style='background:{sig_bg};border:2px solid {sig_border};border-radius:10px;padding:16px 18px;margin-bottom:14px;'>"
         f"<div style='font-size:18.5px;font-weight:900;color:{sig_fg};'>{sig_icon} AKTUELLES SIGNAL: {_html.escape(sig_title)}</div>"
@@ -1093,6 +1112,9 @@ def render_cockpit_html(
 
 
 def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None:
+    if os.environ.get("SKIP_NTFY", "").strip() == "1":
+        print("ℹ️ Stündliches Cockpit-Update ohne Push (SKIP_NTFY=1).")
+        return
     topic = os.environ.get("NTFY_TOPIC", "").strip()
     if not topic:
         return
