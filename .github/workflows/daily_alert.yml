@@ -2,9 +2,8 @@ name: Taegliches Bitcoin Markttechnik Cockpit
 
 on:
   schedule:
-    - cron: '2 7 * * *'   # 07:02 UTC = 09:02 MESZ (Sommerzeit)
-    - cron: '2 8 * * *'   # 08:02 UTC = 09:02 MEZ (Winterzeit)
-  workflow_dispatch:      # Manueller Test jederzeit per Klick
+    - cron: '15 * * * *'   # Stuendlich zur Minute :15 (09:15 Nachricht, sonst nur Cockpit-Update)
+  workflow_dispatch:       # Manueller Test jederzeit per Klick
 
 permissions:
   contents: write
@@ -16,52 +15,66 @@ jobs:
       - name: Repository auschecken
         uses: actions/checkout@v4
 
-      - name: Pruefe 09:00 Uhr DE (Sommer-/Winterzeit)
-        id: tz_check
+      - name: Pruefe ob heute 09:00-Uhr-Push faellig ist
+        id: push_check
         run: |
           python3 - << 'EOF'
           import os, datetime as dt
           from zoneinfo import ZoneInfo
-          hr = dt.datetime.now(ZoneInfo("Europe/Berlin")).hour
+          de = dt.datetime.now(ZoneInfo("Europe/Berlin"))
+          today_str = de.strftime("%Y-%m-%d")
           ev = os.environ.get("GITHUB_EVENT_NAME", "")
-          run_now = "true" if (ev == "workflow_dispatch" or hr == 9) else "false"
-          print(f"Event={ev}, Berlin-Stunde={hr} -> run={run_now}")
+          last_file = "docs/last_push.txt"
+          last_sent = ""
+          if os.path.exists(last_file):
+              with open(last_file, "r", encoding="utf-8") as f:
+                  last_sent = f.read().strip()
+
+          # Push genau 1x taeglich beim ersten Lauf ab 09:00 Uhr DE (oder bei manuellem Test)
+          send_push = (ev == "workflow_dispatch") or (de.hour >= 9 and last_sent != today_str)
+          skip_ntfy = "0" if send_push else "1"
+          print(f"Event={ev}, Berlin={de.strftime('%Y-%m-%d %H:%M')}, last_sent={last_sent} -> send_push={send_push}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"run={run_now}\n")
+              f.write(f"skip_ntfy={skip_ntfy}\n")
+              f.write(f"today_str={today_str}\n")
+              f.write(f"mark_sent={'true' if (send_push and de.hour >= 9) else 'false'}\n")
           EOF
 
       - name: Python 3.11 einrichten
-        if: steps.tz_check.outputs.run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
       - name: Pakete installieren
-        if: steps.tz_check.outputs.run == 'true'
         run: pip install -r requirements.txt
 
-      - name: Cockpit berechnen & Push senden
-        if: steps.tz_check.outputs.run == 'true'
+      - name: Cockpit berechnen & optional Push senden
         env:
           BTC_OUTPUT_DIR: docs
           BTC_PAGES_INDEX: "1"
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           ALERT_MODE: daily_summary
+          SKIP_NTFY: ${{ steps.push_check.outputs.skip_ntfy }}
           COCKPIT_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
         run: python3 bitcoin_markttechnik_colab.py
 
       - name: HTML-Cockpit fuer GitHub Pages speichern
-        if: steps.tz_check.outputs.run == 'true'
         run: |
           touch docs/.nojekyll
+          if [ "${{ steps.push_check.outputs.mark_sent }}" = "true" ]; then
+            echo "${{ steps.push_check.outputs.today_str }}" > docs/last_push.txt
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/index.html docs/apple-touch-icon.png docs/.nojekyll
+          git add -f docs/index.html docs/apple-touch-icon.png docs/.nojekyll
+          if [ -f docs/last_push.txt ]; then
+            git add docs/last_push.txt
+          fi
           if ! git diff --staged --quiet; then
-            git commit -m "Update Bitcoin Cockpit ($(date +'%Y-%m-%d'))"
-            git pull --rebase || true
+            git commit -m "Update Bitcoin Cockpit ($(date +'%Y-%m-%d %H:%M'))"
+            git pull --rebase --autostash || true
             git push
           else
-            echo "Keine Aenderung an docs/index.html"
+            echo "Keine Aenderung an docs/"
           fi
