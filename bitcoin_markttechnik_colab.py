@@ -1115,9 +1115,14 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
     if os.environ.get("SKIP_NTFY", "").strip() == "1":
         print("ℹ️ Stündliches Cockpit-Update ohne Push (SKIP_NTFY=1).")
         return
+
     topic = os.environ.get("NTFY_TOPIC", "").strip()
-    if not topic:
+    ntfy_token = os.environ.get("NTFY_TOKEN", "").strip()
+    tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    tg_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not topic and not (tg_token and tg_chat_id):
         return
+
     server = os.environ.get("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")
     alert_mode = os.environ.get("ALERT_MODE", "daily_summary").strip().lower()
     cockpit_url = os.environ.get("COCKPIT_URL", "").strip()
@@ -1138,6 +1143,7 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
 
     if "VERKAUFEN" in act:
         title = f"VERKAUFSSIGNAL {SYMBOL} ({check_label})"
+        emoji = "🔴"
         priority, tags = "urgent", "rotating_light,red_circle"
         lines = [
             f"Stand: {date_de} · {check_label}",
@@ -1146,6 +1152,7 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
         ]
     elif "KAUFEN" in act:
         title = f"KAUFSIGNAL {SYMBOL} ({check_label})"
+        emoji = "🟢"
         priority, tags = "urgent", "rotating_light,green_circle"
         stp = float(active_res["detail"].get("Min_Stop_EUR", 0.0))
         lines = [
@@ -1156,6 +1163,7 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
         ]
     elif "HALTEN" in act:
         title = f"HALTEN {SYMBOL}: {_fmt_de(c_now, 0)} EUR"
+        emoji = "🔵"
         priority, tags = "default", "large_blue_circle"
         stp = float(active_res["detail"].get("Stop_EUR", 0.0))
         lines = [
@@ -1166,6 +1174,7 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
         ]
     else:
         title = f"CASH {SYMBOL}: {_fmt_de(c_now, 0)} EUR ({passed}/4)"
+        emoji = "🛡️"
         priority, tags = "default", "shield"
         lines = [
             f"Stand: {date_de} · {check_label}",
@@ -1177,21 +1186,43 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
     if cockpit_url:
         lines.append(f"Cockpit: {cockpit_url}")
 
-    # HTTP-Header strikt ASCII halten (requests kodiert Header in latin-1)
-    title_ascii = title.encode("ascii", "replace").decode("ascii")
-    headers = {
-        "Title": title_ascii,
-        "Priority": priority,
-        "Tags": tags,
-    }
-    if cockpit_url:
-        headers["Click"] = cockpit_url
+    # 1) Telegram-Push (zuverlaessig, keine geteilten IP-Limits)
+    if tg_token and tg_chat_id:
+        tg_lines = [_html.escape(ln) for ln in lines]
+        if cockpit_url:
+            tg_lines[-1] = f"🔗 <a href='{_html.escape(cockpit_url)}'>Cockpit oeffnen</a>"
+        tg_text = f"{emoji} <b>{_html.escape(title)}</b>\n" + "\n".join(tg_lines)
+        try:
+            tg_resp = requests.post(
+                f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                json={"chat_id": tg_chat_id, "text": tg_text, "parse_mode": "HTML", "disable_web_page_preview": True},
+                timeout=20,
+            )
+            if tg_resp.status_code >= 400:
+                print(f"⚠️ Telegram-Push fehlgeschlagen (HTTP {tg_resp.status_code}): {tg_resp.text[:200]}")
+            else:
+                print("📲 Telegram-Push gesendet.")
+        except Exception as exc:
+            print(f"⚠️ Telegram-Push Fehler: {exc}")
 
-    resp = requests.post(f"{server}/{topic}", data="\n".join(lines).encode("utf-8"), headers=headers, timeout=20)
-    if resp.status_code >= 400:
-        print(f"⚠️ ntfy-Push fehlgeschlagen (HTTP {resp.status_code}): {resp.text[:200]}")
-    else:
-        print(f"📲 ntfy-Push gesendet an '{topic}' (Priority: {priority}).")
+    # 2) Optional ntfy-Push
+    if topic:
+        title_ascii = title.encode("ascii", "replace").decode("ascii")
+        headers = {
+            "Title": title_ascii,
+            "Priority": priority,
+            "Tags": tags,
+        }
+        if cockpit_url:
+            headers["Click"] = cockpit_url
+        if ntfy_token:
+            headers["Authorization"] = f"Bearer {ntfy_token}"
+
+        resp = requests.post(f"{server}/{topic}", data="\n".join(lines).encode("utf-8"), headers=headers, timeout=20)
+        if resp.status_code >= 400:
+            print(f"⚠️ ntfy-Push fehlgeschlagen (HTTP {resp.status_code}): {resp.text[:200]}")
+        else:
+            print(f"📲 ntfy-Push gesendet an '{topic}' (Priority: {priority}).")
 
 
 def run_bitcoin_cockpit() -> dict:
