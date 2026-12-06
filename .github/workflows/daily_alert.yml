@@ -1,8 +1,6 @@
 name: Taegliches Bitcoin Markttechnik Cockpit
 
 on:
-  schedule:
-    - cron: '19 * * * *'   # GitHub-Backup-Zeitplan (krumme Minute :19)
   workflow_dispatch:
     inputs:
       force_push:
