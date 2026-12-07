@@ -837,9 +837,21 @@ def render_cockpit_html(
         sig_title = "CASH / ABWARTEN — SCHUTZMODUS AKTIV"
         sig_sub = "Bitcoin liegt im Abwärts-/Korrekturmodus. Kapital bleibt sicher im Cash, bis alle 4 Ampeln grün sind."
 
+    # Anzeige: Ein Bruch des Abwärtstrends ist kein automatischer Aufwärtstrend.
+    if d_tr == 1:
+        d1_note = "D1-Aufwärtstrend bestätigt."
+    elif d_tr == -1 and np.isfinite(d_p3):
+        d1_note = (
+            f"Tagesschluss über D1-P3 ({_eur_de(d_p3, 0)}) bricht den bisherigen Abwärtstrend. "
+            "Grün erst bei bestätigtem Aufwärtstrend (+1)."
+        )
+    elif d_tr == 0:
+        d1_note = "D1 ist neutral. Noch kein Aufwärtstrend (+1) bestätigt."
+    else:
+        d1_note = "Grün erst bei bestätigtem D1-Aufwärtstrend (+1)."
+
     conds = [
-        ("1. D1-Trend == +1 (Markttechnik)", d_tr == 1, f"Aktuell: {d_tr:+d} ({d_ph})",
-         "OK — D1 Aufwärtstrend aktiv" if d_tr == 1 else (f"Dreht auf +1 bei Tagesschluss > D1-P3 ({_eur_de(d_p3, 0)})" if not np.isnan(d_p3) else "Warten auf höheres Tief + Ausbruch")),
+        ("1. D1-Trend == +1 (Markttechnik)", d_tr == 1, f"Aktuell: {d_tr:+d} ({d_ph})", d1_note),
         ("2. Kurzfrist-Momentum: Close > EMA21", c_now > ema21, f"{_eur_de(c_now, 0)} vs. {_eur_de(ema21, 0)}",
          f"{_pct_de((c_now / ema21 - 1.0) * 100.0, 1, plus=True)} Abstand (benötigt +{_pct_de(max(0.0, (ema21 / c_now - 1.0) * 100.0), 1)})"),
         ("3. Mittelfrist-Trend: Close > SMA50", c_now > sma50, f"{_eur_de(c_now, 0)} vs. {_eur_de(sma50, 0)}",
