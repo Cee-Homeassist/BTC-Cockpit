@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import html as _html
+import json
 import os
 import re
 import sys
@@ -1141,9 +1142,31 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
 
     act = active_res["action_now"]
     is_urgent = ("KAUFEN" in act) or ("VERKAUFEN" in act)
-    if alert_mode == "signal_only" and not is_urgent:
-        return
+    state_path = os.environ.get("SIGNAL_STATE_FILE", "").strip()
+    signal_kind = "VERKAUFEN" if "VERKAUFEN" in act else "KAUFEN" if "KAUFEN" in act else "HALTEN" if "HALTEN" in act else "CASH"
 
+    def save_signal_state(kind):
+        if state_path:
+            os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True)
+            tmp = state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"action": kind}, f)
+            os.replace(tmp, state_path)
+
+    if alert_mode == "signal_only":
+        previous = ""
+        if state_path and os.path.exists(state_path):
+            with open(state_path, "r", encoding="utf-8") as f:
+                previous = json.load(f).get("action", "")
+        if not is_urgent:
+            save_signal_state(signal_kind)
+            print(f"ℹ️ Kein Kauf-/Verkaufssignal ({signal_kind}); kein Push.")
+            return
+        if state_path and previous == signal_kind:
+            print(f"ℹ️ {signal_kind} bereits gemeldet; kein erneuter Push.")
+            return
+
+    delivered = False
     last = m.iloc[-1]
     c_now = float(last["Close"])
     ema21 = float(last["EMA21"])
@@ -1214,6 +1237,7 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
                 print(f"⚠️ Telegram-Push fehlgeschlagen (HTTP {tg_resp.status_code}): {tg_resp.text[:200]}")
             else:
                 print("📲 Telegram-Push gesendet.")
+                delivered = True
         except Exception as exc:
             print(f"⚠️ Telegram-Push Fehler: {exc}")
 
@@ -1235,6 +1259,12 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
             print(f"⚠️ ntfy-Push fehlgeschlagen (HTTP {resp.status_code}): {resp.text[:200]}")
         else:
             print(f"📲 ntfy-Push gesendet an '{topic}' (Priority: {priority}).")
+            delivered = True
+
+    if alert_mode == "signal_only":
+        if not delivered:
+            raise RuntimeError("Kauf-/Verkaufssignal konnte nicht zugestellt werden; erneuter Versuch beim nächsten Lauf.")
+        save_signal_state(signal_kind)
 
 
 def run_bitcoin_cockpit() -> dict:
