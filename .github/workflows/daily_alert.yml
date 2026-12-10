@@ -1,19 +1,24 @@
 name: Taegliches Bitcoin Markttechnik Cockpit
 
+# Der vorhandene cron-job.org-Trigger startet weiterhin workflow_dispatch.
 on:
   workflow_dispatch:
     inputs:
       force_push:
-        description: 'Push sofort erzwingen (Test)?'
+        description: 'Kompatibilitaet: Push nur bei neuem Kauf- oder Verkaufssignal'
         required: false
-        default: 'true'
+        default: 'false'
         type: choice
         options:
-          - 'true'
           - 'false'
+          - 'true'
 
 permissions:
   contents: write
+
+concurrency:
+  group: bitcoin-cockpit-update
+  cancel-in-progress: false
 
 jobs:
   run-cockpit:
@@ -21,34 +26,6 @@ jobs:
     steps:
       - name: Repository auschecken
         uses: actions/checkout@v4
-
-      - name: Pruefe ob heute 09:00-Uhr-Push faellig ist
-        id: push_check
-        env:
-          FORCE_PUSH: ${{ inputs.force_push }}
-        run: |
-          python3 - << 'EOF'
-          import os, datetime as dt
-          from zoneinfo import ZoneInfo
-          de = dt.datetime.now(ZoneInfo("Europe/Berlin"))
-          today_str = de.strftime("%Y-%m-%d")
-          ev = os.environ.get("GITHUB_EVENT_NAME", "")
-          force_push = os.environ.get("FORCE_PUSH", "").strip().lower() == "true"
-          last_file = "docs/last_push.txt"
-          last_sent = ""
-          if os.path.exists(last_file):
-              with open(last_file, "r", encoding="utf-8") as f:
-                  last_sent = f.read().strip()
-
-          # Push bei manuellem Test (force_push=true) ODER 1x taeglich ab 09:00 Uhr DE
-          send_push = force_push or (de.hour >= 9 and last_sent != today_str)
-          skip_ntfy = "0" if send_push else "1"
-          print(f"Event={ev}, force_push={force_push}, Berlin={de.strftime('%Y-%m-%d %H:%M')}, last_sent={last_sent} -> send_push={send_push}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"skip_ntfy={skip_ntfy}\n")
-              f.write(f"today_str={today_str}\n")
-              f.write(f"mark_sent={'true' if (send_push and de.hour >= 9) else 'false'}\n")
-          EOF
 
       - name: Python 3.11 einrichten
         uses: actions/setup-python@v5
@@ -59,35 +36,34 @@ jobs:
       - name: Pakete installieren
         run: pip install -r requirements.txt
 
-      - name: Cockpit berechnen & optional Push senden
+      - name: Cockpit aktualisieren und neue Signale melden
         env:
           BTC_OUTPUT_DIR: docs
-          BTC_PAGES_INDEX: "1"
+          BTC_PAGES_INDEX: '1'
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          ALERT_MODE: daily_summary
-          SKIP_NTFY: ${{ steps.push_check.outputs.skip_ntfy }}
+          ALERT_MODE: signal_only
+          SKIP_NTFY: '0'
+          SIGNAL_STATE_FILE: docs/btc_signal_state.json
           COCKPIT_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
         run: python3 bitcoin_markttechnik_colab.py
 
-      - name: HTML-Cockpit fuer GitHub Pages speichern
+      - name: Cockpit und Signalstatus speichern
         run: |
+          set -euo pipefail
           touch docs/.nojekyll
-          if [ "${{ steps.push_check.outputs.mark_sent }}" = "true" ]; then
-            echo "${{ steps.push_check.outputs.today_str }}" > docs/last_push.txt
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -f docs/index.html docs/apple-touch-icon.png docs/.nojekyll
-          if [ -f docs/last_push.txt ]; then
-            git add docs/last_push.txt
+          if [ -f docs/btc_signal_state.json ]; then
+            git add -f docs/btc_signal_state.json
           fi
           if ! git diff --staged --quiet; then
             git commit -m "Update Bitcoin Cockpit ($(date +'%Y-%m-%d %H:%M'))"
-            git pull --rebase --autostash || true
+            git pull --rebase --autostash
             git push
           else
-            echo "Keine Aenderung an docs/"
+            echo 'Keine Aenderung an docs/'
           fi
