@@ -502,8 +502,10 @@ def simulate_pro_strategy(
             cash += proc
             trades.append({
                 "Setup": pos[9],
-                "Kaufdatum": cal[pos[4]].strftime("%Y-%m-%d"),
-                "Verkaufsdatum": cal[t].strftime("%Y-%m-%d"),
+                # Die 09-Uhr-Kerze ist nach ihrem Ende datiert: ihr Open
+                # liegt am Vortag um 09 Uhr. Bei UTC-Tagesdaten gilt das nicht.
+                "Kaufdatum": (cal[pos[4]] - pd.Timedelta(days=1) if "Uhr DE" in check_label else cal[pos[4]]).strftime("%Y-%m-%d"),
+                "Verkaufsdatum": (cal[t] - pd.Timedelta(days=1) if "Uhr DE" in check_label else cal[t]).strftime("%Y-%m-%d"),
                 "BTC": round(float(pos[0]), 6),
                 "Kaufkurs_EUR": round(float(pos[1]), 2),
                 "Verkaufskurs_EUR": round(float(ex_px), 2),
@@ -677,11 +679,14 @@ def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.Dat
     eq_map = sub_eq.set_index("Datum")["Alloc_%"]
     in_pos = [(eq_map.get(d, 0.0) > 0.1) for d in dt_s]
     in_b, b_st = False, None
+    # Allokation wird zum Kerzenschluss erfasst; Positionswechsel erfolgen
+    # am Kerzen-Open, bei DE-Schnitt eine Kalenderposition davor.
+    open_shift = pd.Timedelta(days=1) if "Uhr DE" in check_label else pd.Timedelta(0)
     for i, flag in enumerate(in_pos):
         if flag and not in_b:
-            in_b, b_st = True, dt_s.iloc[i]
+            in_b, b_st = True, max(dt_s.iloc[0], dt_s.iloc[i] - open_shift)
         elif not flag and in_b:
-            ax1.axvspan(b_st, dt_s.iloc[i], color="#dcfce7", alpha=0.55, zorder=0)
+            ax1.axvspan(b_st, max(b_st, dt_s.iloc[i] - open_shift), color="#dcfce7", alpha=0.55, zorder=0)
             in_b = False
     if in_b and b_st is not None:
         ax1.axvspan(b_st, dt_s.iloc[-1], color="#dcfce7", alpha=0.55, zorder=0)
@@ -705,9 +710,9 @@ def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.Dat
         b_sub = trades_df[pd.to_datetime(trades_df["Kaufdatum"]) >= d_min]
         s_sub = trades_df[pd.to_datetime(trades_df["Verkaufsdatum"]) >= d_min]
         if len(b_sub) > 0:
-            ax1.scatter(pd.to_datetime(b_sub["Kaufdatum"]), b_sub["Kaufkurs_EUR"], marker="^", color="#16a34a", s=95, edgecolor="#052e16", zorder=6, label=f"Kauf ({check_label})")
+            ax1.scatter(pd.to_datetime(b_sub["Kaufdatum"]), b_sub["Kaufkurs_EUR"], marker="^", color="#16a34a", s=95, edgecolor="#052e16", zorder=6, label=f"Simulierter Kauf am Open ({check_label})")
         if len(s_sub) > 0:
-            ax1.scatter(pd.to_datetime(s_sub["Verkaufsdatum"]), s_sub["Verkaufskurs_EUR"], marker="v", color="#dc2626", s=95, edgecolor="#450a0a", zorder=6, label=f"Verkauf ({check_label})")
+            ax1.scatter(pd.to_datetime(s_sub["Verkaufsdatum"]), s_sub["Verkaufskurs_EUR"], marker="v", color="#dc2626", s=95, edgecolor="#450a0a", zorder=6, label=f"Simulierter Verkauf am Open ({check_label})")
 
     ax1.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: _eur_de(x, 0)))
     ax1.set_ylabel("BTC-EUR (€)")
@@ -1090,7 +1095,12 @@ def render_cockpit_html(
         f"<tbody>{''.join(order_rows)}</tbody></table></div></div>"
         "<div style='background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;overflow:hidden;margin-bottom:14px;'>"
         "<div style='padding:9px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:13.5px;font-weight:800;'>📈 180-TAGE LIVE-CHART: BTC-EUR, EMA21/SMA50/SMA200 &amp; TREND-AMPEL</div>"
-        f"<div style='padding:8px;text-align:center;'><img src='data:image/png;base64,{_b64(live_chart_path)}' style='width:100%;max-width:1200px;height:auto;'></div></div>"
+        f"<div style='padding:8px;text-align:center;'><img src='data:image/png;base64,{_b64(live_chart_path)}' style='width:100%;max-width:1200px;height:auto;'></div>"
+        "<div style='padding:0 12px 10px;color:#475569;font-size:11.5px;'>"
+        "Dreiecke: simulierte Ausführung zum Open der Folgekerze (inkl. modellierter Kosten). "
+        "Das Signal beruht auf dem vorangehenden Kerzenschluss. Beim deutschen Zeitschnitt fallen "
+        "dieser Schluss und das nächste Open auf denselben 09:00-Zeitpunkt. "
+        "Grüne Fläche: simulierte Position offen. Keine echten Orders.</div></div>"
         "<div style='background:#ffffff;border:1px solid #cbd5e1;border-left:4px solid #0f172a;border-radius:8px;padding:13px 15px;margin-bottom:14px;'>"
         "<div style='font-size:13.5px;font-weight:800;margin-bottom:8px;'>🧠 SIGNAL-LOGIK AUF EINEN BLICK</div>"
         "<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px;font-size:12px;color:#334155;'>"
