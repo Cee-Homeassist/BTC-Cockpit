@@ -1055,6 +1055,17 @@ def render_cockpit_html(
                 "</tr>"
             )
 
+    # Aktueller DD auf derselben vollständigen simulierten Equity-Kurve wie
+    # im Backtest-Chart; nicht mit dem größten historischen MaxDD verwechseln.
+    def _current_drawdown(col: str) -> float:
+        values = pd.to_numeric(active_res["eq_df"][col], errors="coerce").dropna()
+        if values.empty or float(values.max()) <= 0:
+            return float("nan")
+        return (float(values.iloc[-1]) / float(values.max()) - 1.0) * 100.0
+
+    current_dd_strategy = _current_drawdown("Equity_EUR")
+    current_dd_bh = _current_drawdown("BH_EUR")
+
     bh = all_results[0][1]["stats"]["bh"]
     bt_rows.append(
         "<tr style='background:#f8fafc;border-top:2px solid #cbd5e1;'>"
@@ -1253,6 +1264,14 @@ def render_cockpit_html(
         "<li><b>Close &lt; SMA200</b> (Sofort-Reißleine Makro)</li></ol></div></div></div>"
         "<details open style='background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;overflow:hidden;margin-bottom:14px;'>"
         f"<summary style='padding:9px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:13.5px;font-weight:800;cursor:pointer;'>⚖️ BACKTEST-VERGLEICH AB {start_de}: MT-PRO ALL-IN VS. BUY &amp; HOLD</summary>"
+        "<div style='display:flex;flex-wrap:wrap;gap:10px;padding:12px 12px 6px;'>"
+        "<div style='flex:1 1 220px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:10px 12px;'>"
+        "<div style='font-size:11px;font-weight:700;color:#475569;'>AKTUELLER DRAWDOWN · MT-PRO</div>"
+        f"<div style='font-size:21px;font-weight:800;color:#166534;'>{_pct_de(current_dd_strategy, 2)}</div></div>"
+        "<div style='flex:1 1 220px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:10px 12px;'>"
+        "<div style='font-size:11px;font-weight:700;color:#475569;'>AKTUELLER DRAWDOWN · BUY &amp; HOLD</div>"
+        f"<div style='font-size:21px;font-weight:800;color:#334155;'>{_pct_de(current_dd_bh, 2)}</div></div></div>"
+        f"<div style='padding:0 12px 8px;color:#64748b;font-size:11px;'>Rückgang vom bisherigen simulierten Depothoch · Signalstand {last_date_de} {check_label}. Nicht der maximale historische Drawdown (MaxDD).</div>"
         "<div style='overflow-x:auto;'><table style='width:100%;border-collapse:collapse;'>"
         f"<thead><tr><th style='{th_l}'>System</th><th style='{th_r}'>Endkapital</th><th style='{th_r}'>CAGR</th><th style='{th_r}'>MaxDD</th><th style='{th_r}'>Calmar</th><th style='{th_r}'>Sharpe</th><th style='{th_r}'>Zeit im Markt</th><th style='{th_r}'>Trades</th><th style='{th_r}'>Win %</th><th style='{th_r}'>PF</th></tr></thead>"
         f"<tbody>{''.join(bt_rows)}</tbody></table></div>"
