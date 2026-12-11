@@ -664,8 +664,8 @@ def simulate_pro_strategy(
 # ------------------------------------------------------------------------------
 # 5. CHARTS & COCKPIT-HTML
 # ------------------------------------------------------------------------------
-def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.DataFrame, save_path: str, check_label: str = "00:00 UTC") -> None:
-    sub_m = m.tail(180).copy().reset_index(drop=True)
+def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.DataFrame, save_path: str, check_label: str = "00:00 UTC", days: int = 180) -> None:
+    sub_m = m.tail(8 if days == 7 else 180).copy().reset_index(drop=True)
     sub_eq = eq_df[eq_df["Datum"].isin(sub_m["Date"])].copy()
     dt_s = pd.to_datetime(sub_m["Date"])
 
@@ -692,6 +692,22 @@ def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.Dat
         ax1.axvspan(b_st, dt_s.iloc[-1], color="#dcfce7", alpha=0.55, zorder=0)
 
     ax1.plot(dt_s, sub_m["Close"], color="#0f172a", lw=2.0, label=f"BTC-EUR Close ({_eur_de(sub_m['Close'].iloc[-1], 0)})")
+    # Nur optisch: ein gerades Schlussstück bis zum zuletzt abgefragten Kurs.
+    # Es werden keine Stundenkurse gespeichert und keine Signale verändert.
+    live = _LIVE_QUOTE_CACHE.get(SYMBOL)
+    if live and "Uhr DE" in check_label:
+        try:
+            hour = _parse_check_hour_de(check_label)
+            live_at = pd.to_datetime(live[1], format="%d.%m.%Y, %H:%M Uhr")
+            signal_at = dt_s.iloc[-1] + pd.Timedelta(hours=hour)
+            elapsed = live_at - signal_at
+            live_px = float(live[0])
+            if pd.Timedelta(0) < elapsed <= pd.Timedelta(days=3) and np.isfinite(live_px) and live_px > 0:
+                display_time = dt_s.iloc[-1] + elapsed
+                ax1.plot([dt_s.iloc[-1], display_time], [float(sub_m["Close"].iloc[-1]), live_px], color="#0f172a", lw=2.0, zorder=4)
+        except (ValueError, TypeError, OverflowError):
+            pass
+
     ax1.plot(dt_s, sub_m["EMA21"], color="#16a34a", lw=1.35, label=f"EMA21 ({_eur_de(sub_m['EMA21'].iloc[-1], 0)}) — Momentum")
     ax1.plot(dt_s, sub_m["SMA50"], color="#2563eb", lw=1.55, label=f"SMA50 ({_eur_de(sub_m['SMA50'].iloc[-1], 0)}) — Schnell-Exit")
     ax1.plot(dt_s, sub_m["SMA200"], color="#d97706", lw=1.65, ls="--", label=f"SMA200 ({_eur_de(sub_m['SMA200'].iloc[-1], 0)}) — Makro-Filter")
@@ -716,7 +732,7 @@ def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.Dat
 
     ax1.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: _eur_de(x, 0)))
     ax1.set_ylabel("BTC-EUR (€)")
-    ax1.set_title(f"Bitcoin (BTC-EUR) Live-Chart — Letzte 180 Tage (Stand: {dt_s.iloc[-1].strftime('%d.%m.%Y')} {check_label})", pad=10)
+    ax1.set_title(f"Bitcoin (BTC-EUR) — Letzte {days} Tage · Signalstand {dt_s.iloc[-1].strftime('%d.%m.%Y')} {check_label}", pad=10)
     ax1.legend(loc="upper left", fontsize=8.3, framealpha=0.94, ncol=2)
 
     d_tr = sub_m["D_Trend"].fillna(0).values
@@ -812,6 +828,7 @@ def render_cockpit_html(
     elapsed_s: float,
     check_label: str = "00:00 UTC (01:00 MEZ)",
     show_reload: bool = False,
+    zoom_chart_path: Optional[str] = None,
 ) -> str:
     last = m.iloc[-1]
     c_now = float(last["Close"])
@@ -1094,9 +1111,14 @@ def render_cockpit_html(
         f"<thead><tr><th style='{th_l}'>Risiko-Profil</th><th style='{th_r}'>Depot</th><th style='{th_l}'>Aktion heute</th><th style='{th_r}'>Ordergröße bei Signal</th><th style='{th_r}'>BTC</th><th style='{th_r}'>Stop-Risiko</th></tr></thead>"
         f"<tbody>{''.join(order_rows)}</tbody></table></div></div>"
         "<div style='background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;overflow:hidden;margin-bottom:14px;'>"
-        "<div style='padding:9px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:13.5px;font-weight:800;'>📈 180-TAGE LIVE-CHART: BTC-EUR, EMA21/SMA50/SMA200 &amp; TREND-AMPEL</div>"
-        f"<div style='padding:8px;text-align:center;'><img src='data:image/png;base64,{_b64(live_chart_path)}' style='width:100%;max-width:1200px;height:auto;'></div>"
+        "<div style='padding:9px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:13.5px;font-weight:800;'>📈 BTC-EUR, EMA21/SMA50/SMA200 &amp; TREND-AMPEL</div>"
+        "<div role='group' aria-label='Zeitraum auswählen' style='padding:10px 12px 0;display:flex;gap:6px;'>"
+        "<button id='btc-range-180' type='button' aria-pressed='true' style='padding:6px 12px;border:1px solid #94a3b8;border-radius:6px;background:#1e5187;color:white;cursor:pointer;' onclick=\"document.getElementById('btc-chart-180').hidden=false;document.getElementById('btc-chart-7').hidden=true;this.setAttribute('aria-pressed','true');this.style.background='#1e5187';this.style.color='white';var b=document.getElementById('btc-range-7');b.setAttribute('aria-pressed','false');b.style.background='white';b.style.color='#1e293b'\">180 Tage</button>"
+        "<button id='btc-range-7' type='button' aria-pressed='false' style='padding:6px 12px;border:1px solid #94a3b8;border-radius:6px;background:white;color:#1e293b;cursor:pointer;' onclick=\"document.getElementById('btc-chart-180').hidden=true;document.getElementById('btc-chart-7').hidden=false;this.setAttribute('aria-pressed','true');this.style.background='#1e5187';this.style.color='white';var b=document.getElementById('btc-range-180');b.setAttribute('aria-pressed','false');b.style.background='white';b.style.color='#1e293b'\">7 Tage</button></div>"
+        f"<div style='padding:8px;text-align:center;'><img id='btc-chart-180' src='data:image/png;base64,{_b64(live_chart_path)}' alt='Bitcoin-Chart über 180 Tage' style='width:100%;max-width:1200px;height:auto;'><img id='btc-chart-7' hidden src='data:image/png;base64,{_b64(zoom_chart_path or live_chart_path)}' alt='Bitcoin-Chart über 7 Tage' style='width:100%;max-width:1200px;height:auto;'></div>"
         "<div style='padding:0 12px 10px;color:#475569;font-size:11.5px;'>"
+        "Die schwarze Linie verbindet den letzten abgeschlossenen Signalkurs direkt mit dem zuletzt abgerufenen Kurs; sie zeigt keinen tatsächlichen Stundenverlauf. "
+        "Signale und Indikatoren verwenden weiterhin ausschließlich abgeschlossene Kerzen. "
         "Dreiecke: simulierte Ausführung zum Open der Folgekerze (inkl. modellierter Kosten). "
         "Das Signal beruht auf dem vorangehenden Kerzenschluss. Beim deutschen Zeitschnitt fallen "
         "dieser Schluss und das nächste Open auf denselben 09:00-Zeitpunkt. "
@@ -1315,16 +1337,18 @@ def run_bitcoin_cockpit() -> dict:
     chart_dir = "/tmp" if pages_index and os.path.exists("/tmp") else out_dir
 
     live_chart_path = os.path.join(chart_dir, "bitcoin_live_180d.png")
+    zoom_chart_path = os.path.join(chart_dir, "bitcoin_live_7d.png")
     hist_chart_path = os.path.join(chart_dir, "bitcoin_hist_vergleich.png")
     html_path = os.path.join(out_dir, "index.html" if pages_index else "bitcoin_colab_cockpit.html")
 
     plot_live_180d_chart(active_res["eq_df"], m, active_res["trades_df"], live_chart_path, check_label=check_label)
+    plot_live_180d_chart(active_res["eq_df"], m, active_res["trades_df"], zoom_chart_path, check_label=check_label, days=7)
     plot_history_comparison(all_results, hist_chart_path)
 
     elapsed_s = time.time() - t0
     html_body = render_cockpit_html(
         active_res, all_results, m, live_chart_path, hist_chart_path,
-        start_iso, elapsed_s, check_label=check_label, show_reload=(export_html and not in_notebook),
+        start_iso, elapsed_s, check_label=check_label, show_reload=(export_html and not in_notebook), zoom_chart_path=zoom_chart_path,
     )
 
     if EXPORT_CSV:
