@@ -664,7 +664,7 @@ def simulate_pro_strategy(
 # ------------------------------------------------------------------------------
 # 5. CHARTS & COCKPIT-HTML
 # ------------------------------------------------------------------------------
-def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.DataFrame, save_path: str, check_label: str = "00:00 UTC", days: int = 180) -> None:
+def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.DataFrame, save_path: str, check_label: str = "00:00 UTC", days: int = 180, intraday_fallback: bool = False) -> None:
     sub_m = m.tail(8 if days == 7 else 180).copy().reset_index(drop=True)
     sub_eq = eq_df[eq_df["Datum"].isin(sub_m["Date"])].copy()
     dt_s = pd.to_datetime(sub_m["Date"])
@@ -732,7 +732,8 @@ def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.Dat
 
     ax1.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: _eur_de(x, 0)))
     ax1.set_ylabel("BTC-EUR (€)")
-    ax1.set_title(f"Bitcoin (BTC-EUR) — Letzte {days} Tage · Signalstand {dt_s.iloc[-1].strftime('%d.%m.%Y')} {check_label}", pad=10)
+    fallback_text = " · Stundenkurse nicht verfügbar, Tagesdaten" if intraday_fallback else ""
+    ax1.set_title(f"Bitcoin (BTC-EUR) — Letzte {days} Tage · Signalstand {dt_s.iloc[-1].strftime('%d.%m.%Y')} {check_label}{fallback_text}", pad=10)
     ax1.legend(loc="upper left", fontsize=8.3, framealpha=0.94, ncol=2)
 
     d_tr = sub_m["D_Trend"].fillna(0).values
@@ -751,6 +752,115 @@ def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.Dat
     plt.tight_layout()
     fig.savefig(save_path, dpi=150, bbox_inches="tight", pad_inches=0.2)
     plt.close(fig)
+
+
+def plot_intraday_7d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.DataFrame, save_path: str, check_label: str) -> None:
+    """7-Tage-Ansicht aus Yahoo-Stundenkerzen; 09-Uhr-Indikatoren bleiben unverändert."""
+    try:
+        resp = requests.get(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{SYMBOL}",
+            params={"range": "8d", "interval": "1h"},
+            headers={"User-Agent": "Mozilla/5.0"}, timeout=20,
+        )
+        resp.raise_for_status()
+        result = resp.json()["chart"]["result"][0]
+        timestamps = result["timestamp"]
+        closes = result["indicators"]["quote"][0]["close"]
+        now_utc = pd.Timestamp.now(tz="UTC")
+        rows = []
+        for epoch, close in zip(timestamps, closes):
+            if close is None or not np.isfinite(float(close)) or float(close) <= 0:
+                continue
+            start = pd.Timestamp(int(epoch), unit="s", tz="UTC")
+            # Yahoo kann zusätzlich einen unregelmäßigen Live-Snapshot liefern.
+            if start.minute != 0 or start.second != 0:
+                continue
+            bar_end = start + pd.Timedelta(hours=1)
+            if bar_end <= now_utc:
+                rows.append((bar_end, float(close)))
+        meta = result.get("meta") or {}
+        if meta.get("regularMarketTime") and meta.get("regularMarketPrice"):
+            quote_at = pd.Timestamp(int(meta["regularMarketTime"]), unit="s", tz="UTC")
+            px = float(meta["regularMarketPrice"])
+            if quote_at <= now_utc + pd.Timedelta(minutes=1) and np.isfinite(px) and px > 0:
+                rows.append((quote_at, px))
+        hourly = pd.DataFrame(rows, columns=["utc", "price"]).drop_duplicates("utc", keep="last").sort_values("utc")
+        hourly = hourly[hourly["utc"] >= now_utc - pd.Timedelta(days=7)]
+        if len(hourly) < 2:
+            raise RuntimeError("Zu wenige Stundenkurse")
+        hourly["local"] = hourly["utc"].dt.tz_convert("Europe/Berlin").dt.tz_localize(None)
+        # Fehlende Stunden explizit unterbrechen statt geradlinig erfinden.
+        xs, ys = [], []
+        last_utc = None
+        for row in hourly.itertuples():
+            if last_utc is not None and row.utc - last_utc > pd.Timedelta(minutes=90):
+                xs.append(row.local - pd.Timedelta(seconds=1))
+                ys.append(np.nan)
+            xs.append(row.local)
+            ys.append(row.price)
+            last_utc = row.utc
+        daily = m.tail(10).copy()
+        if "Uhr DE" in check_label:
+            dates = pd.to_datetime(daily["Date"]) + pd.Timedelta(hours=_parse_check_hour_de(check_label))
+        else:
+            # Standarddaten sind UTC-Tageskerzen; die lokalen Schlusszeiten
+            # werden einzeln konvertiert, einschließlich Sommerzeit.
+            dates = (pd.to_datetime(daily["Date"], utc=True)
+                     .dt.tz_convert("Europe/Berlin").dt.tz_localize(None))
+        plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 10, "axes.titlesize": 11.5, "axes.titleweight": "bold", "axes.grid": True, "grid.alpha": 0.25})
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(13.6, 7.4), sharex=True, gridspec_kw={"height_ratios": [2.4, 0.85]})
+        # Geöffnete Modellposition: Allokation zum Kerzenschluss wird auf
+        # die simulierte Ausführung am Kerzenbeginn zurückdatiert.
+        eq_recent = eq_df.tail(11).copy()
+        t_eq = pd.to_datetime(eq_recent["Datum"]) + pd.Timedelta(hours=9)
+        active = eq_recent["Alloc_%"].fillna(0).values > .1
+        position_start = None
+        for timestamp, is_open in zip(t_eq, active):
+            boundary = timestamp - pd.Timedelta(days=1) if "Uhr DE" in check_label else timestamp
+            if is_open and position_start is None:
+                position_start = boundary
+            elif not is_open and position_start is not None:
+                ax1.axvspan(position_start, boundary, color="#dcfce7", alpha=.55, zorder=0)
+                position_start = None
+        if position_start is not None:
+            ax1.axvspan(position_start, hourly["local"].iloc[-1], color="#dcfce7", alpha=.55, zorder=0)
+        ax1.plot(xs, ys, color="#0f172a", lw=2.0, label="BTC-EUR Stundenkurse + letzter Kurs")
+        ax1.step(dates, daily["EMA21"], where="post", color="#16a34a", lw=1.35, label="EMA21 (09-Uhr-Signalwerte)")
+        ax1.step(dates, daily["SMA50"], where="post", color="#2563eb", lw=1.55, label="SMA50 (09-Uhr-Signalwerte)")
+        ax1.step(dates, daily["SMA200"], where="post", color="#d97706", lw=1.65, ls="--", label="SMA200 (09-Uhr-Signalwerte)")
+        if pd.notna(daily["D_P3"].iloc[-1]):
+            ax1.axhline(float(daily["D_P3"].iloc[-1]), color="#dc2626", lw=.95, ls=":", alpha=.75, label="Aktueller D1-P3")
+        if pd.notna(daily["W_P3"].iloc[-1]):
+            ax1.axhline(float(daily["W_P3"].iloc[-1]), color="#7c3aed", lw=.95, ls=":", alpha=.75, label="Aktueller W1-P3")
+        if eq_recent["Stop_EUR"].notna().any():
+            ax1.step(t_eq, eq_recent["Stop_EUR"], where="post", color="#dc2626", lw=1.5, ls="-.", label="Aktiver Trailing-Stop")
+        if len(trades_df):
+            start_cut = hourly["local"].iloc[0].normalize()
+            for col, price_col, symbol, color, caption in [
+                ("Kaufdatum", "Kaufkurs_EUR", "^", "#16a34a", "Simulierter Kauf"),
+                ("Verkaufsdatum", "Verkaufskurs_EUR", "v", "#dc2626", "Simulierter Verkauf")]:
+                selected = trades_df[pd.to_datetime(trades_df[col]) >= start_cut]
+                if not selected.empty:
+                    ax1.scatter(pd.to_datetime(selected[col]) + pd.Timedelta(hours=9), selected[price_col], marker=symbol, s=80, color=color, edgecolor="#1f2937", zorder=6, label=caption)
+        ax1.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: _eur_de(x, 0)))
+        ax1.set_ylabel("BTC-EUR (€)")
+        last_label = hourly["local"].iloc[-1].strftime("%d.%m.%Y %H:%M")
+        ax1.set_title(f"Bitcoin (BTC-EUR) — Letzte 7 Tage · letzter Kurs {last_label} Uhr DE", pad=10)
+        ax1.legend(loc="upper left", fontsize=8.3, framealpha=.94, ncol=2)
+        ax2.step(dates, daily["W_Trend"].fillna(0), where="post", color="#7c3aed", lw=1.8, label="W1-Trend (Signalstand)")
+        ax2.step(dates, daily["D_Trend"].fillna(0), where="post", color="#0284c7", lw=1.4, label="D1-Trend (Signalstand)")
+        ax2.axhline(0, color="#64748b", lw=.8, ls="--")
+        ax2.set_yticks([-1,0,1]); ax2.set_yticklabels(["-1 (Abwärts)","0 (Neutral)","+1 (Aufwärts)"])
+        ax2.set_ylim(-1.35,1.35); ax2.set_xlabel("Datum und Uhrzeit (Deutschland)")
+        ax2.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=5, maxticks=9))
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m."))
+        ax2.legend(loc="lower left", fontsize=8.5, framealpha=.94, ncol=2)
+        ax1.set_xlim(xs[0], xs[-1] + pd.Timedelta(minutes=30))
+        plt.tight_layout(); fig.savefig(save_path, dpi=150, bbox_inches="tight", pad_inches=.2); plt.close(fig)
+        print(f"📈 7-Tage-Chart: {len(hourly)} Stunden-/Kurspunkte bis {last_label} Uhr DE.")
+    except Exception as exc:
+        print(f"⚠️ Stundenkurse nicht verfügbar ({type(exc).__name__}); zeige gekennzeichnete Tagesdaten.")
+        plot_live_180d_chart(eq_df, m, trades_df, save_path, check_label=check_label, days=7, intraday_fallback=True)
 
 
 def plot_history_comparison(results: list[tuple[str, dict, str]], save_path: str) -> None:
@@ -1117,8 +1227,9 @@ def render_cockpit_html(
         "<button id='btc-range-7' type='button' aria-pressed='false' style='padding:6px 12px;border:1px solid #94a3b8;border-radius:6px;background:white;color:#1e293b;cursor:pointer;' onclick=\"document.getElementById('btc-chart-180').hidden=true;document.getElementById('btc-chart-7').hidden=false;this.setAttribute('aria-pressed','true');this.style.background='#1e5187';this.style.color='white';var b=document.getElementById('btc-range-180');b.setAttribute('aria-pressed','false');b.style.background='white';b.style.color='#1e293b'\">7 Tage</button></div>"
         f"<div style='padding:8px;text-align:center;'><img id='btc-chart-180' src='data:image/png;base64,{_b64(live_chart_path)}' alt='Bitcoin-Chart über 180 Tage' style='width:100%;max-width:1200px;height:auto;'><img id='btc-chart-7' hidden src='data:image/png;base64,{_b64(zoom_chart_path or live_chart_path)}' alt='Bitcoin-Chart über 7 Tage' style='width:100%;max-width:1200px;height:auto;'></div>"
         "<div style='padding:0 12px 10px;color:#475569;font-size:11.5px;'>"
-        "Die schwarze Linie verbindet den letzten abgeschlossenen Signalkurs direkt mit dem zuletzt abgerufenen Kurs; sie zeigt keinen tatsächlichen Stundenverlauf. "
-        "Signale und Indikatoren verwenden weiterhin ausschließlich abgeschlossene Kerzen. "
+        "7 Tage: schwarze Linie aus abgeschlossenen Stundenkursen und letztem verfügbarem Kurs; Datenlücken unterbrechen die Linie. "
+        "180 Tage: Tages-Signalkurse und eine direkte Verbindung zum letzten Kurs. "
+        "Signale und Indikatoren verwenden weiterhin ausschließlich abgeschlossene Tageskerzen. "
         "Dreiecke: simulierte Ausführung zum Open der Folgekerze (inkl. modellierter Kosten). "
         "Das Signal beruht auf dem vorangehenden Kerzenschluss. Beim deutschen Zeitschnitt fallen "
         "dieser Schluss und das nächste Open auf denselben 09:00-Zeitpunkt. "
@@ -1342,7 +1453,7 @@ def run_bitcoin_cockpit() -> dict:
     html_path = os.path.join(out_dir, "index.html" if pages_index else "bitcoin_colab_cockpit.html")
 
     plot_live_180d_chart(active_res["eq_df"], m, active_res["trades_df"], live_chart_path, check_label=check_label)
-    plot_live_180d_chart(active_res["eq_df"], m, active_res["trades_df"], zoom_chart_path, check_label=check_label, days=7)
+    plot_intraday_7d_chart(active_res["eq_df"], m, active_res["trades_df"], zoom_chart_path, check_label=check_label)
     plot_history_comparison(all_results, hist_chart_path)
 
     elapsed_s = time.time() - t0
