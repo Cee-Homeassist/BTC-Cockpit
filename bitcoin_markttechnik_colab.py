@@ -855,7 +855,7 @@ def plot_intraday_30d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.
         ax2.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=5, maxticks=9))
         ax2.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m."))
         ax2.legend(loc="lower left", fontsize=8.5, framealpha=.94, ncol=2)
-        ax1.set_xlim(xs[0], xs[-1] + pd.Timedelta(minutes=30))
+        ax1.set_xlim(xs[0], xs[-1] + pd.Timedelta(hours=10))
         plt.tight_layout(); fig.savefig(save_path, dpi=150, bbox_inches="tight", pad_inches=.2); plt.close(fig)
         print(f"📈 30-Tage-Chart: {len(hourly)} Stunden-/Kurspunkte bis {last_label} Uhr DE.")
     except Exception as exc:
