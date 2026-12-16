@@ -825,9 +825,19 @@ def plot_intraday_30d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.
         if position_start is not None:
             ax1.axvspan(position_start, hourly["local"].iloc[-1], color="#dcfce7", alpha=.55, zorder=0)
         ax1.plot(xs, ys, color="#0f172a", lw=2.0, label="BTC-EUR Stundenkurse + letzter Kurs")
-        ax1.step(dates, daily["EMA21"], where="post", color="#16a34a", lw=1.35, label="EMA21 (09-Uhr-Signalwerte)")
-        ax1.step(dates, daily["SMA50"], where="post", color="#2563eb", lw=1.55, label="SMA50 (09-Uhr-Signalwerte)")
-        ax1.step(dates, daily["SMA200"], where="post", color="#d97706", lw=1.65, ls="--", label="SMA200 (09-Uhr-Signalwerte)")
+        # Ausschliesslich grafische Verbindung der abgeschlossenen Tageswerte.
+        # Zwischenwerte sind interpoliert, nicht die tatsaechlich gueltigen Signale.
+        # Nach dem letzten Tageswert waagerecht bis zum aktuellen Kurs verlaengern.
+        for col, color, width, style in [("EMA21", "#16a34a", 1.35, "-"),
+                                         ("SMA50", "#2563eb", 1.55, "-"),
+                                         ("SMA200", "#d97706", 1.65, "--")]:
+            line_dates = list(dates)
+            line_values = list(daily[col])
+            if line_dates and hourly["local"].iloc[-1] > line_dates[-1]:
+                line_dates.append(hourly["local"].iloc[-1])
+                line_values.append(line_values[-1])
+            ax1.plot(line_dates, line_values, color=color, lw=width, ls=style,
+                     label=f"{col} (Tageswerte, grafisch verbunden)")
         if pd.notna(daily["D_P3"].iloc[-1]):
             ax1.axhline(float(daily["D_P3"].iloc[-1]), color="#dc2626", lw=.95, ls=":", alpha=.75, label="Aktueller D1-P3")
         if pd.notna(daily["W_P3"].iloc[-1]):
@@ -1239,6 +1249,7 @@ def render_cockpit_html(
         f"<div style='padding:8px;text-align:center;'><img id='btc-chart-180' src='data:image/png;base64,{_b64(live_chart_path)}' alt='Bitcoin-Chart über 180 Tage' style='width:100%;max-width:1200px;height:auto;'><img id='btc-chart-7' hidden src='data:image/png;base64,{_b64(zoom_chart_path or live_chart_path)}' alt='Bitcoin-Chart über 30 Tage' style='width:100%;max-width:1200px;height:auto;'></div>"
         "<div style='padding:0 12px 10px;color:#475569;font-size:11.5px;'>"
         "30 Tage: schwarze Linie aus abgeschlossenen Stundenkursen und letztem verfügbarem Kurs; Datenlücken unterbrechen die Linie. "
+        "EMA/SMA in der 30-Tage-Ansicht: Tageswerte grafisch geradlinig verbunden; Zwischenwerte sind keine tatsächlichen Intraday-Signalwerte. "
         "180 Tage: Tages-Signalkurse und eine direkte Verbindung zum letzten Kurs. "
         "Signale und Indikatoren verwenden weiterhin ausschließlich abgeschlossene Tageskerzen. "
         "Dreiecke: simulierte Ausführung zum Open der Folgekerze (inkl. modellierter Kosten). "
