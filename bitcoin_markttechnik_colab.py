@@ -1227,6 +1227,7 @@ def render_cockpit_html(
         "<div style='background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);color:#ffffff;padding:16px 20px;border-radius:10px;margin-bottom:14px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;'>"
         "<div><div style='font-size:18px;font-weight:800;'>📡 BITCOIN MARKTTECHNIK PRO — LIVE-SIGNAL-COCKPIT</div>"
         f"<div style='font-size:12px;color:#cbd5e1;margin-top:3px;'>Signal-Schluss: <b>{last_date_de} · {check_label} ({_eur_de(c_now, 2)})</b>{live_info_html} · ATR14: <b>{_eur_de(atr14, 0)}</b> · Start: <b>{start_de}</b></div></div>"
+        f"{render_tagesverlauf_html(_TAGESVERLAUF)}"
         f"<div style='display:flex;flex-wrap:wrap;align-items:center;gap:8px;'><div style='font-size:11.5px;background:rgba(255,255,255,0.12);padding:5px 11px;border-radius:999px;'>W1: {w_lbl} · D1: {d_lbl} ({d_ph}) · {_fmt_de(elapsed_s, 1)}s</div>{reload_btn}</div></div>"
         f"<div style='background:{sig_bg};border:2px solid {sig_border};border-radius:10px;padding:16px 18px;margin-bottom:14px;'>"
         f"<div style='font-size:18.5px;font-weight:900;color:{sig_fg};'>{sig_icon} AKTUELLES SIGNAL: {_html.escape(sig_title)}</div>"
@@ -1440,6 +1441,56 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
         save_signal_state(signal_kind)
 
 
+def fetch_tagesverlauf_de(symbol: str, now: Optional[pd.Timestamp] = None) -> Optional[dict]:
+    """Kursänderung seit 00:00 Europe/Berlin, nur gültiger stundengenauer Open."""
+    try:
+        now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+        if now.tzinfo is None:
+            raise ValueError("Zeitstempel benötigt eine Zeitzone")
+        now = now.tz_convert("UTC")
+        day_start = now.tz_convert("Europe/Berlin").normalize().tz_convert("UTC")
+        resp = requests.get(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
+            params={"range": "2d", "interval": "1h"},
+            headers={"User-Agent": "Mozilla/5.0"}, timeout=12,
+        )
+        resp.raise_for_status()
+        record = resp.json()["chart"]["result"][0]
+        meta = record["meta"]
+        current = float(meta["regularMarketPrice"])
+        quote_at = pd.Timestamp(int(meta["regularMarketTime"]), unit="s", tz="UTC")
+        if not np.isfinite(current) or current <= 0 or quote_at < day_start or quote_at > now + pd.Timedelta(minutes=1) or now - quote_at > pd.Timedelta(hours=2):
+            return None
+        ts, opens = record["timestamp"], record["indicators"]["quote"][0]["open"]
+        hits = [value for stamp, value in zip(ts, opens)
+                if pd.Timestamp(int(stamp), unit="s", tz="UTC") == day_start]
+        if len(hits) != 1 or hits[0] is None:
+            return None
+        base = float(hits[0])
+        if not np.isfinite(base) or base <= 0:
+            return None
+        return {"pct": (current / base - 1.0) * 100.0, "quote_at": quote_at.tz_convert("Europe/Berlin").strftime("%d.%m.%Y, %H:%M Uhr"), "base": base}
+    except Exception as exc:
+        print(f"⚠️ Tagesverlauf nicht verfügbar ({type(exc).__name__}).")
+        return None
+
+
+def render_tagesverlauf_html(data: Optional[dict]) -> str:
+    if not data:
+        return ("<div style='background:rgba(255,255,255,.10);border-radius:9px;padding:8px 13px;'>"
+                "<div style='font-size:11px;color:#cbd5e1;'>BTC-EUR seit 00:00 Uhr DE</div>"
+                "<strong style='font-size:19px;color:#cbd5e1;'>Nicht verfügbar</strong></div>")
+    pct = float(data["pct"])
+    color = "#86efac" if pct > 0 else "#fca5a5" if pct < 0 else "#f8fafc"
+    return ("<div style='background:rgba(255,255,255,.10);border-radius:9px;padding:8px 13px;'>"
+            "<div style='font-size:11px;color:#cbd5e1;'>BTC-EUR seit 00:00 Uhr DE</div>"
+            f"<strong style='font-size:24px;color:{color};'>{_pct_de(pct, 2, plus=True)}</strong>"
+            f"<div style='font-size:10px;color:#cbd5e1;'>Kursstand {_html.escape(data['quote_at'])}</div></div>")
+
+
+_TAGESVERLAUF = None
+
+
 def run_bitcoin_cockpit() -> dict:
     t0 = time.time()
     in_notebook = ("google.colab" in sys.modules) or ("ipykernel" in sys.modules)
@@ -1486,6 +1537,8 @@ def run_bitcoin_cockpit() -> dict:
     plot_intraday_30d_chart(active_res["eq_df"], m, active_res["trades_df"], zoom_chart_path, check_label=check_label)
     plot_history_comparison(all_results, hist_chart_path)
 
+    global _TAGESVERLAUF
+    _TAGESVERLAUF = fetch_tagesverlauf_de(SYMBOL)
     elapsed_s = time.time() - t0
     html_body = render_cockpit_html(
         active_res, all_results, m, live_chart_path, hist_chart_path,
