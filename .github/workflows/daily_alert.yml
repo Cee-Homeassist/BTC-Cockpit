@@ -37,6 +37,8 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Cockpit aktualisieren und neue Signale melden
+        id: cockpit
+        continue-on-error: true
         env:
           BTC_OUTPUT_DIR: docs
           BTC_PAGES_INDEX: '1'
@@ -50,7 +52,8 @@ jobs:
           COCKPIT_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
         run: python3 bitcoin_markttechnik_colab.py
 
-      - name: Cockpit und Signalstatus speichern
+      - name: Fertiges Cockpit und Signalstatus speichern
+        if: ${{ always() && steps.cockpit.outputs.html_ready == 'true' }}
         run: |
           set -euo pipefail
           touch docs/.nojekyll
@@ -67,3 +70,7 @@ jobs:
           else
             echo 'Keine Aenderung an docs/'
           fi
+
+      - name: Fehler beim Cockpit-Lauf sichtbar machen
+        if: ${{ always() && steps.cockpit.outcome == 'failure' }}
+        run: exit 1

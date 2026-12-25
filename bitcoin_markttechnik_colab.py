@@ -95,6 +95,18 @@ def _pct_de(val: float, decimals: int = 1, plus: bool = False) -> str:
 
 _LIVE_QUOTE_CACHE: dict[str, tuple[float, str]] = {}
 
+# Datenprobleme des aktuellen Laufs: (Stufe, Text). "STOPP" = Signal nicht verwenden, "HINWEIS" = nur Info.
+_DATEN_WARNUNGEN: list[tuple[str, str]] = []
+
+
+def _warnung(stufe: str, text: str) -> None:
+    _DATEN_WARNUNGEN.append((stufe, text))
+    print(f"⚠️ {stufe}: {text}")
+
+
+def _signal_gesperrt() -> bool:
+    return any(st == "STOPP" for st, _ in _DATEN_WARNUNGEN)
+
 
 def _parse_check_hour_de(raw: str) -> Optional[int]:
     s = (raw or "").strip()
@@ -102,6 +114,15 @@ def _parse_check_hour_de(raw: str) -> Optional[int]:
         return None
     m_h = re.match(r"^(\d{1,2}):\d{2}", s)
     return int(m_h.group(1)) if m_h else None
+
+
+def _pruefe_tageskerzen(df: pd.DataFrame, nur_abgeschlossen: bool) -> None:
+    """Warnt, wenn die letzte erwartete 00:00-UTC-Tageskerze fehlt."""
+    heute = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+    soll = heute - pd.Timedelta(days=1) if nur_abgeschlossen else heute
+    ist = df["Date"].iloc[-1]
+    if ist < soll:
+        _warnung("STOPP", f"Kursdaten veraltet: letzte Tageskerze {ist.strftime('%d.%m.%Y')}, erwartet {soll.strftime('%d.%m.%Y')}.")
 
 
 def fetch_yahoo_crypto_for_check_time(
@@ -113,11 +134,15 @@ def fetch_yahoo_crypto_for_check_time(
     raw_1d, cur, dropped_1d = fetch_yahoo_crypto(symbol, start_fetch=start_fetch, ignore_open_intraday=ignore_open_intraday)
     cut_hr = _parse_check_hour_de(check_uhrzeit)
     if cut_hr is None:
+        _pruefe_tageskerzen(raw_1d, ignore_open_intraday)
         return raw_1d, cur, dropped_1d, "00:00 UTC (01:00 MEZ)"
 
     # Für menschliche deutsche Uhrzeiten: letzte ~730 Tage als 1h-Kerzen exakt auf cut_hr:00 Europe/Berlin resamplen
     url_1h = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=730d&interval=1h"
+    err_1h = "unbekannt"
     for attempt in range(3):
+        if attempt:
+            time.sleep(2.0 ** attempt)
         try:
             r = requests.get(url_1h, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
             if r.status_code == 200:
@@ -146,6 +171,35 @@ def fetch_yahoo_crypto_for_check_time(
                 if ignore_open_intraday:
                     df_1h = df_1h[df_1h["Date"] < cur_bucket]
 
+                # Aktualität prüfen: Die letzte Stundenkerze muss bis zum Check-Zeitpunkt reichen
+                letzte_std = d_loc.loc[df_1h.index[-1]] + pd.Timedelta(hours=1)
+                if ignore_open_intraday:
+                    soll_std = cur_bucket + pd.Timedelta(hours=cut_hr)
+                else:
+                    soll_std = now_de - pd.Timedelta(hours=2)
+                veraltet = letzte_std < soll_std
+
+                # Lücken in der letzten Kerze: Soll-Stunden in UTC zählen (Zeitumstellung: 23 oder 25 Stunden)
+                luecken: list[pd.Timestamp] = []
+                if ignore_open_intraday:
+                    bis = soll_std.tz_localize("Europe/Berlin").tz_convert("UTC")
+                    von = (soll_std - pd.Timedelta(days=1)).tz_localize("Europe/Berlin").tz_convert("UTC")
+                    soll_h = pd.date_range(von, bis, freq="h", inclusive="left")
+                    luecken = list(soll_h.difference(pd.DatetimeIndex(df_1h["dt_utc"]).floor("h")))
+                # Erste vorhandene Stunde je Kerze (für die Open-Korrektur unten)
+                erste_std = d_loc.loc[df_1h.index].dt.hour.groupby(df_1h["Date"]).first()
+                letzte_h = d_loc.loc[df_1h.index].dt.hour.groupby(df_1h["Date"]).last()
+                # Ältere Lücken zählen (Anzeige in der Datenbasis-Zeile)
+                ist_h = df_1h["dt_utc"].dt.floor("h").groupby(df_1h["Date"]).nunique()
+                tage_alle = pd.date_range(df_1h["Date"].min(), df_1h["Date"].max(), freq="D")[1:]
+                grenzen = (tage_alle + pd.Timedelta(hours=cut_hr)).tz_localize("Europe/Berlin")
+                grenzen_e = (tage_alle + pd.Timedelta(days=1, hours=cut_hr)).tz_localize("Europe/Berlin")
+                soll_je_tag = pd.Series((grenzen_e - grenzen) / pd.Timedelta(hours=1), index=tage_alle).round().astype(int)
+                fehl = (soll_je_tag - ist_h.reindex(tage_alle, fill_value=0)).clip(lower=0)
+                if not ignore_open_intraday:
+                    fehl = fehl.iloc[:-1]
+                fehl = fehl[fehl > 0]
+
                 agg = df_1h.groupby("Date").agg(
                     Open=("Open", "first"),
                     High=("High", "max"),
@@ -153,20 +207,46 @@ def fetch_yahoo_crypto_for_check_time(
                     Close=("Close", "last"),
                     Volume=("Volume", "sum"),
                 ).reset_index()
+                # Randstunden reparieren: Close einer Kerze und Open der Folgekerze sind derselbe Zeitpunkt.
+                ohne_erste = agg["Date"].map(erste_std).ne(cut_hr)
+                ohne_letzte = agg["Date"].map(letzte_h).ne((cut_hr - 1) % 24)
+                folgetag = agg["Date"].shift(-1).eq(agg["Date"] + pd.Timedelta(days=1))
+                vortag = agg["Date"].shift(1).eq(agg["Date"] - pd.Timedelta(days=1))
+                rep_c = ohne_letzte & folgetag & ~ohne_erste.shift(-1, fill_value=True)
+                agg.loc[rep_c, "Close"] = agg["Open"].shift(-1)[rep_c]
+                rep_o = ohne_erste & vortag
+                agg.loc[rep_o, "Open"] = agg["Close"].shift(1)[rep_o]
+                agg["High"] = agg[["High", "Open", "Close"]].max(axis=1)
+                agg["Low"] = agg[["Low", "Open", "Close"]].min(axis=1)
                 # Erste abgeschnittene Start-Kerze verwerfen, falls unvollständig
                 if len(agg) > 2:
                     agg = agg.iloc[1:].reset_index(drop=True)
                 # Das Close der Kerze mit Datum D fand am Tag D+1 um cut_hr:00 Uhr DE statt -> auf Schluss-Datum D+1 legen!
+                # Das Open (= Ausführungskurs) lag dagegen am Tag D -> für Trade-Liste & Chart merken.
+                agg["ExecDate"] = agg["Date"]
                 agg["Date"] = agg["Date"] + pd.Timedelta(days=1)
 
                 first_d = agg["Date"].min()
                 pre = raw_1d[raw_1d["Date"] < first_d].copy()
+                pre["ExecDate"] = pre["Date"]
                 full = pd.concat([pre, agg], ignore_index=True).sort_values("Date").drop_duplicates("Date", keep="last").reset_index(drop=True)
-                return full, cur, True, f"{cut_hr:02d}:00 Uhr DE"
-        except Exception:
-            time.sleep(0.5 * (attempt + 1))
+                full.attrs["wechsel"] = first_d
+                full.attrs["luecken"] = {
+                    "tage": int(len(fehl)), "stunden": int(fehl.sum()), "von": int(len(tage_alle)),
+                    "liste": [(d_f + pd.Timedelta(days=1)).strftime("%d.%m.%Y") + f" ({int(n_f)} h)" for d_f, n_f in fehl.iloc[::-1].head(5).items()],
+                }
+                if veraltet:
+                    _warnung("STOPP", f"Kursdaten unvollständig: Stundenkurse nur bis {letzte_std.strftime('%d.%m.%Y %H:%M')}, benötigt bis {soll_std.strftime('%d.%m.%Y %H:%M')} Uhr DE.")
+                elif luecken:
+                    txt_l = ", ".join(x.tz_convert("Europe/Berlin").strftime("%H:%M") for x in luecken[:6]) + (" …" if len(luecken) > 6 else "")
+                    _warnung("STOPP", f"Lücke in der letzten Tageskerze: {len(luecken)} von {len(soll_h)} Stunden fehlen ({txt_l} Uhr DE).")
+                return full, cur, ignore_open_intraday, f"{cut_hr:02d}:00 Uhr DE"
+            err_1h = f"HTTP {r.status_code}"
+        except Exception as exc:
+            err_1h = type(exc).__name__
 
-    print("⚠️ 1h-Datenabruf fehlgeschlagen – falle auf Standard 00:00 UTC zurück.")
+    _warnung("STOPP", f"Stundenkurse nicht abrufbar ({err_1h}). Anzeige beruht auf dem Tagesschluss 00:00 UTC statt {cut_hr:02d}:00 Uhr DE.")
+    _pruefe_tageskerzen(raw_1d, ignore_open_intraday)
     return raw_1d, cur, dropped_1d, "00:00 UTC (01:00 MEZ)"
 
 
@@ -180,6 +260,8 @@ def fetch_yahoo_crypto(symbol: str, start_fetch: str, ignore_open_intraday: bool
     )
     last_err = None
     for attempt in range(4):
+        if attempt:
+            time.sleep(2.0 ** attempt)
         try:
             r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
             if r.status_code == 200:
@@ -217,7 +299,6 @@ def fetch_yahoo_crypto(symbol: str, start_fetch: str, ignore_open_intraday: bool
             last_err = f"HTTP {r.status_code}"
         except Exception as exc:
             last_err = str(exc)
-            time.sleep(0.5 * (attempt + 1))
     raise RuntimeError(f"Fehler beim Laden von {symbol}: {last_err}")
 
 
@@ -226,14 +307,18 @@ def fetch_yahoo_crypto(symbol: str, start_fetch: str, ignore_open_intraday: bool
 # ------------------------------------------------------------------------------
 def clean_and_prepare_ohlc(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
+    if "ExecDate" not in df.columns:
+        df["ExecDate"] = df["Date"]
     holi = (df["Open"] == df["High"]) & (df["High"] == df["Low"]) & ((df["Close"] / df["Open"] - 1.0).abs() > 0.05)
     if holi.any():
-        df.loc[holi, ["Open", "High", "Low"]] = np.repeat(df.loc[holi, "Close"].values[:, None], 3, axis=1)
+        df.loc[holi, ["High", "Low"]] = np.repeat(df.loc[holi, "Close"].values[:, None], 2, axis=1)
 
-    prev_c = df["Close"].shift(1).fillna(df["Close"])
-    bad_open = ((df["Open"] / df["Close"] - 1.0).abs() > 0.20) & ((df["Close"] / prev_c - 1.0).abs() < 0.12)
+    # Open = Ausführungskurs: Ob und wodurch er korrigiert wird, darf nur vom Vortags-Close abhängen,
+    # nie vom späteren Close derselben Kerze (sonst Look-ahead). BTC handelt 24/7: Open ~ Vortags-Close.
+    prev_c = df["Close"].shift(1).fillna(df["Open"])
+    bad_open = (df["Open"] / prev_c - 1.0).abs() > 0.20
     if bad_open.any():
-        df.loc[bad_open, "Open"] = df.loc[bad_open, "Close"]
+        df.loc[bad_open, "Open"] = prev_c[bad_open]
         bad_h = bad_open & (df["High"] > df["Close"] * 1.20)
         df.loc[bad_h, "High"] = df.loc[bad_h, "Close"]
 
@@ -400,7 +485,7 @@ def prepare_pro_dataframe(raw_df: pd.DataFrame, weekly_anchor: str = "W-SUN") ->
     wmap = st_w[["Date", "Trend", "Phase", "P2", "P3"]].rename(
         columns={"Date": "W_Date", "Trend": "W_Trend", "Phase": "W_Phase", "P2": "W_P2", "P3": "W_P3"}
     )
-    cols = ["Date", "Open", "High", "Low", "Close", "ATR14", "EMA21", "SMA50", "SMA200", "Is_IB", "Is_BullOB", "Is_BullRev"]
+    cols = ["Date", "ExecDate", "Open", "High", "Low", "Close", "ATR14", "EMA21", "SMA50", "SMA200", "Is_IB", "Is_BullOB", "Is_BullRev"]
     merged = pd.merge_asof(
         df_pa[cols].sort_values("Date"),
         wmap.sort_values("W_Date"),
@@ -459,6 +544,7 @@ def simulate_pro_strategy(
         df = df[df["Date"] <= pd.Timestamp(end_iso)].reset_index(drop=True)
 
     cal = pd.DatetimeIndex(df["Date"])
+    ex_cal = pd.DatetimeIndex(df["ExecDate"])  # tatsächlicher Ausführungstag des Open
     n = len(cal)
     O = df["Open"].values.astype(float)
     L = df["Low"].values.astype(float)
@@ -502,10 +588,9 @@ def simulate_pro_strategy(
             cash += proc
             trades.append({
                 "Setup": pos[9],
-                # Die 09-Uhr-Kerze ist nach ihrem Ende datiert: ihr Open
-                # liegt am Vortag um 09 Uhr. Bei UTC-Tagesdaten gilt das nicht.
-                "Kaufdatum": (cal[pos[4]] - pd.Timedelta(days=1) if "Uhr DE" in check_label else cal[pos[4]]).strftime("%Y-%m-%d"),
-                "Verkaufsdatum": (cal[t] - pd.Timedelta(days=1) if "Uhr DE" in check_label else cal[t]).strftime("%Y-%m-%d"),
+                # Ausführungstag je Kerze: UTC-Tageskerzen und DE-Kerzen sind unterschiedlich datiert.
+                "Kaufdatum": ex_cal[pos[4]].strftime("%Y-%m-%d"),
+                "Verkaufsdatum": ex_cal[t].strftime("%Y-%m-%d"),
                 "BTC": round(float(pos[0]), 6),
                 "Kaufkurs_EUR": round(float(pos[1]), 2),
                 "Verkaufskurs_EUR": round(float(ex_px), 2),
@@ -627,13 +712,20 @@ def simulate_pro_strategy(
 
     t_last = n - 1
     c_last = float(C[t_last])
+    einstieg: dict = {}
     if pos is not None:
+        einstieg = {
+            "Kauf": ex_cal[pos[4]].strftime("%d.%m.%Y"),
+            "Kaufkurs_EUR": round(float(pos[1]), 2),
+            "Haltetage": int((cal[t_last] - ex_cal[pos[4]]).days),
+            "Gewinn_%": round((c_last / float(pos[1]) - 1.0) * 100.0, 2),
+        }
         if pos[7]:
             action_now = f"VERKAUFEN ({check_label})"
-            detail = {"Grund": pos[8], "BTC": round(pos[0], 6), "Wert_EUR": round(pos[0] * c_last, 2)}
+            detail = {**einstieg, "Grund": pos[8], "BTC": round(pos[0], 6), "Wert_EUR": round(pos[0] * c_last, 2)}
         else:
             action_now = "HALTEN (Position offen)"
-            detail = {"Kauf": cal[pos[4]].strftime("%d.%m.%Y"), "Stop_EUR": round(pos[2], 2), "Wert_EUR": round(pos[0] * c_last, 2)}
+            detail = {**einstieg, "Stop_EUR": round(pos[2], 2), "Wert_EUR": round(pos[0] * c_last, 2)}
     elif pending is not None:
         stp_p, s_nm = pending
         action_now = f"KAUFEN ({check_label})"
@@ -641,6 +733,13 @@ def simulate_pro_strategy(
     else:
         action_now = "CASH / ABWARTEN (Schutz aktiv)"
         detail = {"Hinweis": "Alle 4 Einstiegs-Ampeln müssen grün sein."}
+        if trades:
+            lt = trades[-1]
+            detail.update({
+                "Letzter_Verkauf": pd.Timestamp(lt["Verkaufsdatum"]).strftime("%d.%m.%Y"),
+                "Letzter_Verkaufskurs_EUR": lt["Verkaufskurs_EUR"],
+                "Letztes_Ergebnis_%": lt["PnL_%"],
+            })
 
     return {
         "id": strat_id,
@@ -678,15 +777,14 @@ def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.Dat
 
     eq_map = sub_eq.set_index("Datum")["Alloc_%"]
     in_pos = [(eq_map.get(d, 0.0) > 0.1) for d in dt_s]
+    ex_s = pd.to_datetime(sub_m["ExecDate"])
     in_b, b_st = False, None
-    # Allokation wird zum Kerzenschluss erfasst; Positionswechsel erfolgen
-    # am Kerzen-Open, bei DE-Schnitt eine Kalenderposition davor.
-    open_shift = pd.Timedelta(days=1) if "Uhr DE" in check_label else pd.Timedelta(0)
+    # Allokation wird zum Kerzenschluss erfasst; Positionswechsel erfolgen am Kerzen-Open (ExecDate).
     for i, flag in enumerate(in_pos):
         if flag and not in_b:
-            in_b, b_st = True, max(dt_s.iloc[0], dt_s.iloc[i] - open_shift)
+            in_b, b_st = True, max(dt_s.iloc[0], ex_s.iloc[i])
         elif not flag and in_b:
-            ax1.axvspan(b_st, max(b_st, dt_s.iloc[i] - open_shift), color="#dcfce7", alpha=0.55, zorder=0)
+            ax1.axvspan(b_st, max(b_st, ex_s.iloc[i]), color="#dcfce7", alpha=0.55, zorder=0)
             in_b = False
     if in_b and b_st is not None:
         ax1.axvspan(b_st, dt_s.iloc[-1], color="#dcfce7", alpha=0.55, zorder=0)
@@ -754,6 +852,16 @@ def plot_live_180d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.Dat
     plt.close(fig)
 
 
+def _kerzenzeit_de(datum: pd.Series, check_label: str, schluss: bool) -> pd.Series:
+    """Deutsche Ortszeit von Kerzenschluss (Date) bzw. Kerzen-Open (ExecDate)."""
+    d = pd.to_datetime(pd.Series(datum))
+    if "Uhr DE" in check_label:
+        return d + pd.Timedelta(hours=_parse_check_hour_de(check_label) or 0)
+    if schluss:  # UTC-Tageskerze D schließt um 00:00 UTC am Folgetag
+        d = d + pd.Timedelta(days=1)
+    return d.dt.tz_localize("UTC").dt.tz_convert("Europe/Berlin").dt.tz_localize(None)
+
+
 def plot_intraday_30d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.DataFrame, save_path: str, check_label: str) -> None:
     """30-Tage-Ansicht aus Yahoo-Stundenkerzen; 09-Uhr-Indikatoren bleiben unverändert."""
     try:
@@ -800,23 +908,17 @@ def plot_intraday_30d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.
             ys.append(row.price)
             last_utc = row.utc
         daily = m.tail(33).copy()
-        if "Uhr DE" in check_label:
-            dates = pd.to_datetime(daily["Date"]) + pd.Timedelta(hours=_parse_check_hour_de(check_label))
-        else:
-            # Standarddaten sind UTC-Tageskerzen; die lokalen Schlusszeiten
-            # werden einzeln konvertiert, einschließlich Sommerzeit.
-            dates = (pd.to_datetime(daily["Date"], utc=True)
-                     .dt.tz_convert("Europe/Berlin").dt.tz_localize(None))
+        dates = _kerzenzeit_de(daily["Date"], check_label, schluss=True)
         plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 10, "axes.titlesize": 11.5, "axes.titleweight": "bold", "axes.grid": True, "grid.alpha": 0.25})
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(13.6, 7.4), sharex=True, gridspec_kw={"height_ratios": [2.4, 0.85]})
         # Geöffnete Modellposition: Allokation zum Kerzenschluss wird auf
         # die simulierte Ausführung am Kerzenbeginn zurückdatiert.
         eq_recent = eq_df.tail(34).copy()
-        t_eq = pd.to_datetime(eq_recent["Datum"]) + pd.Timedelta(hours=9)
+        t_eq = _kerzenzeit_de(eq_recent["Datum"], check_label, schluss=True)
+        t_open = _kerzenzeit_de(eq_recent["Datum"].map(m.set_index("Date")["ExecDate"]), check_label, schluss=False)
         active = eq_recent["Alloc_%"].fillna(0).values > .1
         position_start = None
-        for timestamp, is_open in zip(t_eq, active):
-            boundary = timestamp - pd.Timedelta(days=1) if "Uhr DE" in check_label else timestamp
+        for boundary, is_open in zip(t_open, active):
             if is_open and position_start is None:
                 position_start = boundary
             elif not is_open and position_start is not None:
@@ -851,7 +953,7 @@ def plot_intraday_30d_chart(eq_df: pd.DataFrame, m: pd.DataFrame, trades_df: pd.
                 ("Verkaufsdatum", "Verkaufskurs_EUR", "v", "#dc2626", "Simulierter Verkauf")]:
                 selected = trades_df[pd.to_datetime(trades_df[col]) >= start_cut]
                 if not selected.empty:
-                    ax1.scatter(pd.to_datetime(selected[col]) + pd.Timedelta(hours=9), selected[price_col], marker=symbol, s=80, color=color, edgecolor="#1f2937", zorder=6, label=caption)
+                    ax1.scatter(_kerzenzeit_de(selected[col], check_label, schluss=False), selected[price_col], marker=symbol, s=80, color=color, edgecolor="#1f2937", zorder=6, label=caption)
         ax1.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: _eur_de(x, 0)))
         ax1.set_ylabel("BTC-EUR (€)")
         last_label = hourly["local"].iloc[-1].strftime("%d.%m.%Y %H:%M")
@@ -938,6 +1040,22 @@ def _save_app_icon_png(save_path: str) -> str:
         return base64.b64encode(f.read()).decode("ascii")
 
 
+def _positions_zeile(detail: dict) -> str:
+    """Stand der simulierten Strategie in Worten (für Cockpit und Push)."""
+    if "Kaufkurs_EUR" in detail:
+        tage = int(detail["Haltetage"])
+        return (
+            f"Strategie investiert seit {detail['Kauf']} ({tage} {'Tag' if tage == 1 else 'Tage'}) · "
+            f"Einstieg {_eur_de(detail['Kaufkurs_EUR'], 0)} · aktuell {_pct_de(detail['Gewinn_%'], 1, plus=True)}"
+        )
+    if "Letzter_Verkauf" in detail:
+        return (
+            f"Strategie nicht investiert · letzter Verkauf {detail['Letzter_Verkauf']} zu "
+            f"{_eur_de(detail['Letzter_Verkaufskurs_EUR'], 0)} (Ergebnis {_pct_de(detail['Letztes_Ergebnis_%'], 1, plus=True)})"
+        )
+    return ""
+
+
 def render_cockpit_html(
     active_res: dict,
     all_results: list[tuple[str, dict, str]],
@@ -949,6 +1067,9 @@ def render_cockpit_html(
     check_label: str = "00:00 UTC (01:00 MEZ)",
     show_reload: bool = False,
     zoom_chart_path: Optional[str] = None,
+    historisch: bool = False,
+    wechsel: Optional[pd.Timestamp] = None,
+    luecken_info: Optional[dict] = None,
 ) -> str:
     last = m.iloc[-1]
     c_now = float(last["Close"])
@@ -974,11 +1095,36 @@ def render_cockpit_html(
     elif "HALTEN" in act:
         sig_bg, sig_fg, sig_border, sig_icon = "#dbeafe", "#1e3a8a", "#2563eb", "🔵"
         sig_title = "POSITION HALTEN — AUFWÄRTSTREND AKTIV"
-        sig_sub = f"Stop-Absicherung aktiv bei {_eur_de(active_res['detail'].get('Stop_EUR', 0), 0)} (oder Exit bei Schluss < SMA50 / SMA200). Tipp: Stop-Order fest an der Börse hinterlegen."
+        sig_sub = f"Stop-Absicherung aktiv bei {_eur_de(active_res['detail'].get('Stop_EUR', 0), 0)} ({_pct_de((active_res['detail'].get('Stop_EUR', 0) / c_now - 1.0) * 100.0, 1)} vom Kurs; oder Exit bei Schluss < SMA50 / SMA200). Der Backtest prüft den Stop nur zum Check-Zeitpunkt; eine feste Börsen-Order kann früher auslösen."
     else:
         sig_bg, sig_fg, sig_border, sig_icon = "#fff7ed", "#7c2d12", "#ea580c", "🛡️"
         sig_title = "CASH / ABWARTEN — SCHUTZMODUS AKTIV"
         sig_sub = "Bitcoin liegt im Abwärts-/Korrekturmodus. Kapital bleibt sicher im Cash, bis alle 4 Ampeln grün sind."
+
+    pos_info = "" if _signal_gesperrt() else _positions_zeile(active_res["detail"])
+    pos_html = f"<div style='font-size:14.5px;font-weight:700;margin-top:6px;'>{_html.escape(pos_info)}</div>" if pos_info else ""
+    if _signal_gesperrt():
+        sig_sub = f"Rechnerisch ergäbe sich: {act}. Bitte Skript später erneut starten."
+        sig_bg, sig_fg, sig_border, sig_icon = "#fef9c3", "#713f12", "#ca8a04", "⚠️"
+        sig_title = "KEIN GÜLTIGES SIGNAL — KURSDATEN UNVOLLSTÄNDIG"
+    sig_kopf = f"HISTORISCHES SIGNAL VOM {last_date_de} (NICHT HANDELN)" if historisch else "AKTUELLES SIGNAL"
+    warn_html = "".join(
+        "<div style='background:#fef9c3;border:2px solid #ca8a04;border-radius:10px;padding:11px 15px;margin-bottom:14px;font-size:13px;color:#713f12;'>"
+        f"⚠️ <b>{_html.escape(st_w)}:</b> {_html.escape(tx_w)}</div>"
+        for st_w, tx_w in _DATEN_WARNUNGEN
+    )
+    basis_html = (
+        "<div style='padding:7px 12px;font-size:11.5px;color:#475569;'>"
+        f"Datenbasis: bis {(wechsel - pd.Timedelta(days=1)).strftime('%d.%m.%Y')} Tagesschluss 00:00 UTC, ab {wechsel.strftime('%d.%m.%Y')} Tagesschluss {check_label}. "
+        "Yahoo liefert Stundenkurse nur für 730 Tage; das Endkapital kann sich daher je nach Lauftag leicht ändern.</div>"
+    ) if wechsel is not None else ""
+    if basis_html and luecken_info is not None:
+        lk = luecken_info
+        lk_txt = (
+            f"Stundenkurse lückenlos ({lk['von']} Tageskerzen geprüft)." if lk["tage"] == 0 else
+            f"Lücken in {lk['tage']} von {lk['von']} Tageskerzen ({lk['stunden']} Stunden), zuletzt: {', '.join(lk['liste'])}."
+        )
+        basis_html = basis_html.replace("</div>", f"<br>{_html.escape(lk_txt)}</div>")
 
     # Anzeige: Ein Bruch des Abwärtstrends ist kein automatischer Aufwärtstrend.
     if d_tr == 1:
@@ -1003,8 +1149,25 @@ def render_cockpit_html(
          f"{_pct_de((c_now / sma200 - 1.0) * 100.0, 1, plus=True)} Abstand (benötigt +{_pct_de(max(0.0, (sma200 / c_now - 1.0) * 100.0), 1)})"),
     ]
     passed_cnt = sum(1 for _, ok, _, _ in conds if ok)
+
+    # Seit wann gilt der aktuelle Ampel-Zustand ohne Unterbrechung? (nur Tagesschlüsse)
+    def _seit_text(erfuellt: pd.Series) -> str:
+        werte = erfuellt.to_numpy(dtype=bool)
+        wechsel_idx = np.flatnonzero(werte != werte[-1])
+        start = int(wechsel_idx[-1]) + 1 if len(wechsel_idx) else 0
+        seit = pd.Timestamp(m["Date"].iloc[start])
+        tage = int((pd.Timestamp(m["Date"].iloc[-1]) - seit).days)
+        dauer = "neu" if tage == 0 else f"{tage} {'Tag' if tage == 1 else 'Tage'}"
+        return f"{'Erfüllt' if werte[-1] else 'Nicht erfüllt'} seit {seit.strftime('%d.%m.%Y')} ({dauer})"
+
+    seit_texte = [
+        _seit_text(m["D_Trend"] == 1),
+        _seit_text(m["Close"] > m["EMA21"]),
+        _seit_text(m["Close"] > m["SMA50"]),
+        _seit_text(m["Close"] > m["SMA200"]),
+    ]
     cond_cards = []
-    for title_c, ok_c, val_c, note_c in conds:
+    for (title_c, ok_c, val_c, note_c), seit_c in zip(conds, seit_texte):
         c_bg = "#f0fdf4" if ok_c else "#fef2f2"
         c_bd = "#86efac" if ok_c else "#fecaca"
         c_fg = "#166534" if ok_c else "#991b1b"
@@ -1015,6 +1178,7 @@ def render_cockpit_html(
             f"<span style='font-size:12px;font-weight:800;color:#0f172a;'>{_html.escape(title_c)}</span>"
             f"<span style='font-size:10.5px;font-weight:800;color:{c_fg};'>{badge}</span></div>"
             f"<div style='font-size:14px;font-weight:800;color:{c_fg};margin:5px 0 3px 0;'>{_html.escape(val_c)}</div>"
+            f"<div style='font-size:12px;font-weight:700;color:{c_fg};margin-bottom:3px;'>{_html.escape(seit_c)}</div>"
             f"<div style='font-size:11.5px;color:#475569;'>{_html.escape(note_c)}</div></div>"
         )
 
@@ -1054,11 +1218,21 @@ def render_cockpit_html(
             ord_eur = float(int((max(0.0, ord_eur) + 1e-9) // 5.0) * 5.0)
             btc_qty = ord_eur / c_now
             risk_eur = btc_qty * stop_dist_eur
+            if _signal_gesperrt():
+                # Keine handelbare Aktion oder Ordergröße aus unvollständigen Kursdaten anzeigen
+                order_rows.append(
+                    f"<tr><td style='{td_l}font-weight:700;'>{_html.escape(lbl)}</td>"
+                    f"<td style='{td_r}'>{_eur_de(eq_m, 0)}</td>"
+                    f"<td style='{td_l}font-weight:800;color:#a16207;'>⚠️ GESPERRT – kein gültiges Signal</td>"
+                    + f"<td style='{td_r}'>—</td>" * 3 + "</tr>"
+                )
+                continue
+            akt_txt = f"HISTORISCH (nicht handeln): {r_obj['action_now']}" if historisch else r_obj["action_now"]
             order_rows.append(
                 "<tr>"
                 f"<td style='{td_l}font-weight:700;'>{_html.escape(lbl)}</td>"
                 f"<td style='{td_r}'>{_eur_de(eq_m, 0)}</td>"
-                f"<td style='{td_l}font-weight:700;'>{_html.escape(r_obj['action_now'])}</td>"
+                f"<td style='{td_l}font-weight:700;'>{_html.escape(akt_txt)}</td>"
                 f"<td style='{td_r}font-weight:700;'>{_eur_de(ord_eur, 0)} ({_pct_de(ord_eur / max(eq_m, 1) * 100.0, 0)})</td>"
                 f"<td style='{td_r}'>{_fmt_de(btc_qty, 4)} BTC</td>"
                 f"<td style='{td_r}'>{_eur_de(risk_eur, 0)} ({_pct_de(risk_eur / max(eq_m, 1) * 100.0, 1)})</td>"
@@ -1217,7 +1391,7 @@ def render_cockpit_html(
         "padding:5px 11px;border-radius:999px;font-size:11.5px;font-weight:700;cursor:pointer;'>🔄 Aktualisieren</button>"
     ) if show_reload else ""
 
-    live_q = _LIVE_QUOTE_CACHE.get(SYMBOL)
+    live_q = None if historisch else _LIVE_QUOTE_CACHE.get(SYMBOL)
     live_info_html = (
         f" · Live-Kurs ({live_q[1]}): <b>{_eur_de(live_q[0], 2)}</b>"
     ) if live_q else ""
@@ -1229,18 +1403,20 @@ def render_cockpit_html(
         f"<div style='font-size:12px;color:#cbd5e1;margin-top:3px;'>Signal-Schluss: <b>{last_date_de} · {check_label} ({_eur_de(c_now, 2)})</b>{live_info_html} · ATR14: <b>{_eur_de(atr14, 0)}</b> · Start: <b>{start_de}</b></div>"
         f"<div style='display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:7px;'><div style='font-size:11.5px;background:rgba(255,255,255,0.12);padding:5px 11px;border-radius:999px;'>W1: {w_lbl} · D1: {d_lbl} ({d_ph}) · {_fmt_de(elapsed_s, 1)}s</div>{reload_btn}</div></div>"
         f"{render_tagesverlauf_html(_TAGESVERLAUF)}</div>"
+        f"{warn_html}"
         f"<div style='background:{sig_bg};border:2px solid {sig_border};border-radius:10px;padding:16px 18px;margin-bottom:14px;'>"
-        f"<div style='font-size:18.5px;font-weight:900;color:{sig_fg};'>{sig_icon} AKTUELLES SIGNAL: {_html.escape(sig_title)}</div>"
+        f"<div style='font-size:18.5px;font-weight:900;color:{sig_fg};'>{sig_icon} {sig_kopf}: {_html.escape(sig_title)}</div>"
+        f"<div style='color:{sig_fg};'>{pos_html}</div>"
         f"<div style='font-size:13px;color:{sig_fg};margin-top:5px;'>{_html.escape(sig_sub)}</div></div>"
         "<div style='background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;padding:13px 15px;margin-bottom:14px;'>"
         "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;'>"
         "<div style='font-size:13.5px;font-weight:800;'>🚦 EINSTIEGS-AMPEL (4/4 ERFORDERLICH FÜR KAUFSIGNAL)</div>"
-        f"<span style='padding:2px 10px;border-radius:999px;background:{'#dcfce7' if passed_cnt==4 else '#fee2e2'};color:{'#166534' if passed_cnt==4 else '#991b1b'};font-size:11.5px;font-weight:800;'>{passed_cnt} von 4 erfüllt</span></div>"
+        f"<span style='padding:2px 10px;border-radius:999px;background:{'#dcfce7' if passed_cnt==4 else '#fee2e2'};color:{'#166534' if passed_cnt==4 else '#991b1b'};font-size:11.5px;font-weight:800;'>{passed_cnt} von 4 erfüllt{' (ungeprüft)' if _signal_gesperrt() else ''}</span></div>"
         f"<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px;'>{''.join(cond_cards)}</div></div>"
         "<div style='background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;overflow:hidden;margin-bottom:14px;'>"
-        f"<div style='padding:9px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:13.5px;font-weight:800;'>💼 DEPOT-STATUS &amp; ORDER-RECHNER (Hypothetischer Initial-Stop: {_eur_de(pot_stp, 0)} / -{_pct_de(stop_dist_pct, 1)})</div>"
+        f"<div style='padding:9px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:13.5px;font-weight:800;'>💼 DEPOT-STATUS &amp; ORDER-RECHNER {'(gesperrt: Kursdaten unvollständig)' if _signal_gesperrt() else f'(Hypothetischer Initial-Stop: {_eur_de(pot_stp, 0)} / -{_pct_de(stop_dist_pct, 1)})'}</div>"
         "<div style='overflow-x:auto;'><table style='width:100%;border-collapse:collapse;'>"
-        f"<thead><tr><th style='{th_l}'>Risiko-Profil</th><th style='{th_r}'>Depot</th><th style='{th_l}'>Aktion heute</th><th style='{th_r}'>Ordergröße bei Signal</th><th style='{th_r}'>BTC</th><th style='{th_r}'>Stop-Risiko</th></tr></thead>"
+        f"<thead><tr><th style='{th_l}'>Risiko-Profil</th><th style='{th_r}'>Depot</th><th style='{th_l}'>{'Aktion am Stichtag' if historisch else 'Aktion heute'}</th><th style='{th_r}'>Ordergröße bei Signal</th><th style='{th_r}'>BTC</th><th style='{th_r}'>Stop-Risiko</th></tr></thead>"
         f"<tbody>{''.join(order_rows)}</tbody></table></div></div>"
         "<div style='background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;overflow:hidden;margin-bottom:14px;'>"
         "<div style='padding:9px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:13.5px;font-weight:800;'>📈 BTC-EUR, EMA21/SMA50/SMA200 &amp; TREND-AMPEL</div>"
@@ -1286,7 +1462,7 @@ def render_cockpit_html(
         f"<div style='padding:0 12px 8px;color:#64748b;font-size:11px;'>Rückgang vom bisherigen simulierten Depothoch · Signalstand {last_date_de} {check_label}. Nicht der maximale historische Drawdown (MaxDD).</div>"
         "<div style='overflow-x:auto;'><table style='width:100%;border-collapse:collapse;'>"
         f"<thead><tr><th style='{th_l}'>System</th><th style='{th_r}'>Endkapital</th><th style='{th_r}'>CAGR</th><th style='{th_r}'>MaxDD</th><th style='{th_r}'>Calmar</th><th style='{th_r}'>Sharpe</th><th style='{th_r}'>Zeit im Markt</th><th style='{th_r}'>Trades</th><th style='{th_r}'>Win %</th><th style='{th_r}'>PF</th></tr></thead>"
-        f"<tbody>{''.join(bt_rows)}</tbody></table></div>"
+        f"<tbody>{''.join(bt_rows)}</tbody></table></div>{basis_html}"
         f"<div style='padding:8px;text-align:center;'><img src='data:image/png;base64,{_b64(hist_chart_path)}' style='width:100%;max-width:1200px;height:auto;'></div></details>"
         f"{matrix_html}"
         "<details style='background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;overflow:hidden;margin-bottom:14px;'>"
@@ -1318,26 +1494,41 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
     is_urgent = ("KAUFEN" in act) or ("VERKAUFEN" in act)
     state_path = os.environ.get("SIGNAL_STATE_FILE", "").strip()
     signal_kind = "VERKAUFEN" if "VERKAUFEN" in act else "KAUFEN" if "KAUFEN" in act else "HALTEN" if "HALTEN" in act else "CASH"
+    signal_date = pd.Timestamp(m["Date"].iloc[-1]).strftime("%Y-%m-%d")
+    gesperrt = _signal_gesperrt()
+    heute_de = pd.Timestamp.now(tz="Europe/Berlin").strftime("%Y-%m-%d")
 
-    def save_signal_state(kind):
+    state: dict = {}
+    if state_path and os.path.exists(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as f:
+                geladen = json.load(f)
+            state = geladen if isinstance(geladen, dict) else {}
+        except (OSError, ValueError) as exc:
+            # Lieber doppelt melden als ein Signal wegen defekter Statusdatei verlieren
+            print(f"⚠️ Signalzustand nicht lesbar ({type(exc).__name__}); beginne neu.")
+
+    def save_signal_state(**neu) -> None:
+        state.update(neu)
         if state_path:
             os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True)
             tmp = state_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"action": kind}, f)
+                json.dump(state, f)
             os.replace(tmp, state_path)
 
     if alert_mode == "signal_only":
-        previous = ""
-        if state_path and os.path.exists(state_path):
-            with open(state_path, "r", encoding="utf-8") as f:
-                previous = json.load(f).get("action", "")
-        if not is_urgent:
-            save_signal_state(signal_kind)
+        if gesperrt:
+            # Warnung höchstens einmal pro Tag; der gespeicherte Signalzustand bleibt unverändert
+            if state.get("warn_date") == heute_de:
+                print("ℹ️ Datenwarnung heute bereits gemeldet; kein erneuter Push.")
+                return
+        elif not is_urgent:
+            save_signal_state(action=signal_kind, date=signal_date)
             print(f"ℹ️ Kein Kauf-/Verkaufssignal ({signal_kind}); kein Push.")
             return
-        if state_path and previous == signal_kind:
-            print(f"ℹ️ {signal_kind} bereits gemeldet; kein erneuter Push.")
+        elif state.get("action") == signal_kind and state.get("date", signal_date) == signal_date:
+            print(f"ℹ️ {signal_kind} vom {signal_date} bereits gemeldet; kein erneuter Push.")
             return
 
     delivered = False
@@ -1392,6 +1583,15 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
             f"SMA50: {_eur_de(sma50, 0)} | SMA200: {_eur_de(sma200, 0)}",
         ]
 
+    pos_info = _positions_zeile(active_res["detail"])
+    if pos_info:
+        lines.append(pos_info)
+    if gesperrt:
+        title = f"KEIN GUELTIGES SIGNAL {SYMBOL}: Kursdaten unvollstaendig"
+        emoji, priority, tags = "⚠️", "high", "warning"
+        lines = [f"Stand: {date_de} · {check_label}", f"Rechnerisch (ungeprueft): {act}"]
+    lines.extend(tx_w for _, tx_w in _DATEN_WARNUNGEN)
+
     if cockpit_url:
         lines.append(f"Cockpit: {cockpit_url}")
 
@@ -1413,7 +1613,8 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
                 print("📲 Telegram-Push gesendet.")
                 delivered = True
         except Exception as exc:
-            print(f"⚠️ Telegram-Push Fehler: {exc}")
+            # Nur den Fehlertyp ausgeben: Der volle Text enthält die URL samt Bot-Token!
+            print(f"⚠️ Telegram-Push Fehler: {type(exc).__name__}")
 
     # 2) Optional ntfy-Push
     if topic:
@@ -1428,17 +1629,27 @@ def send_ntfy_alert(active_res: dict, m: pd.DataFrame, check_label: str) -> None
         if ntfy_token:
             headers["Authorization"] = f"Bearer {ntfy_token}"
 
-        resp = requests.post(f"{server}/{topic}", data="\n".join(lines).encode("utf-8"), headers=headers, timeout=20)
-        if resp.status_code >= 400:
+        try:
+            resp = requests.post(f"{server}/{topic}", data="\n".join(lines).encode("utf-8"), headers=headers, timeout=20)
+        except Exception as exc:
+            print(f"⚠️ ntfy-Push Fehler: {type(exc).__name__}")
+            resp = None
+        if resp is None:
+            pass
+        elif resp.status_code >= 400:
             print(f"⚠️ ntfy-Push fehlgeschlagen (HTTP {resp.status_code}): {resp.text[:200]}")
         else:
             print(f"📲 ntfy-Push gesendet an '{topic}' (Priority: {priority}).")
             delivered = True
 
+    # Nicht zugestellte Signale/Warnungen lassen den Lauf sichtbar fehlschlagen (HTML ist dann schon geschrieben)
+    if not delivered and (is_urgent or gesperrt):
+        raise RuntimeError("Signal bzw. Datenwarnung konnte nicht zugestellt werden; erneuter Versuch beim nächsten Lauf.")
     if alert_mode == "signal_only":
-        if not delivered:
-            raise RuntimeError("Kauf-/Verkaufssignal konnte nicht zugestellt werden; erneuter Versuch beim nächsten Lauf.")
-        save_signal_state(signal_kind)
+        if gesperrt:
+            save_signal_state(warn_date=heute_de)
+        else:
+            save_signal_state(action=signal_kind, date=signal_date)
 
 
 def fetch_tagesverlauf_de(symbol: str, now: Optional[pd.Timestamp] = None) -> Optional[dict]:
@@ -1493,6 +1704,8 @@ _TAGESVERLAUF = None
 
 def run_bitcoin_cockpit() -> dict:
     t0 = time.time()
+    _DATEN_WARNUNGEN.clear()
+    _LIVE_QUOTE_CACHE.clear()
     in_notebook = ("google.colab" in sys.modules) or ("ipykernel" in sys.modules)
     start_iso = _parse_date_input(START_DATUM) or "2015-07-01"
     end_iso = _parse_date_input(END_DATUM)
@@ -1503,6 +1716,18 @@ def run_bitcoin_cockpit() -> dict:
         SYMBOL, start_fetch=start_fetch, check_uhrzeit=CHECK_UHRZEIT_DE, ignore_open_intraday=NUR_ABGESCHLOSSENE_KERZEN
     )
     m = prepare_pro_dataframe(raw_df, weekly_anchor=WEEKLY_ANCHOR)
+    wechsel = raw_df.attrs.get("wechsel")
+
+    # END_DATUM gilt für alles (Signal, Ampel, Charts), nicht nur für die Simulation
+    historisch = bool(end_iso) and pd.Timestamp(end_iso) <= m["Date"].iloc[-1]
+    if historisch:
+        m = m[m["Date"] <= pd.Timestamp(end_iso)].reset_index(drop=True)
+        if len(m) == 0:
+            raise RuntimeError(f"Enddatum {end_iso} liegt vor dem ersten verfügbaren Kurs.")
+        _DATEN_WARNUNGEN.clear()
+        _LIVE_QUOTE_CACHE.clear()
+        if wechsel is not None and wechsel > m["Date"].iloc[-1]:
+            wechsel, check_label = None, "00:00 UTC (01:00 MEZ)"
 
     specs = [
         ("mt_allin", "MT-Pro All-In (100% bei Signal)", "pro", "all_in", "dp3_on_profit", "#15803d"),
@@ -1534,15 +1759,19 @@ def run_bitcoin_cockpit() -> dict:
     html_path = os.path.join(out_dir, "index.html" if pages_index else "bitcoin_colab_cockpit.html")
 
     plot_live_180d_chart(active_res["eq_df"], m, active_res["trades_df"], live_chart_path, check_label=check_label)
-    plot_intraday_30d_chart(active_res["eq_df"], m, active_res["trades_df"], zoom_chart_path, check_label=check_label)
+    if historisch:
+        plot_live_180d_chart(active_res["eq_df"], m, active_res["trades_df"], zoom_chart_path, check_label=check_label, days=30)
+    else:
+        plot_intraday_30d_chart(active_res["eq_df"], m, active_res["trades_df"], zoom_chart_path, check_label=check_label)
     plot_history_comparison(all_results, hist_chart_path)
 
     global _TAGESVERLAUF
-    _TAGESVERLAUF = fetch_tagesverlauf_de(SYMBOL)
+    _TAGESVERLAUF = None if historisch else fetch_tagesverlauf_de(SYMBOL)
     elapsed_s = time.time() - t0
     html_body = render_cockpit_html(
         active_res, all_results, m, live_chart_path, hist_chart_path,
         start_iso, elapsed_s, check_label=check_label, show_reload=(export_html and not in_notebook), zoom_chart_path=zoom_chart_path,
+        historisch=historisch, wechsel=wechsel, luecken_info=None if historisch else raw_df.attrs.get("luecken"),
     )
 
     if EXPORT_CSV:
@@ -1571,18 +1800,26 @@ def run_bitcoin_cockpit() -> dict:
                 f"<!DOCTYPE html><html lang='de'><head>{head_tags}</head>"
                 f"<body style='background:#f1f5f9;margin:0;padding:max(14px,env(safe-area-inset-top)) 14px max(18px,env(safe-area-inset-bottom)) 14px;'>{html_body}</body></html>"
             )
+        # GitHub Actions: Folgeschritte können damit auch bei fehlgeschlagenem Push veröffentlichen
+        gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()
+        if gh_out:
+            with open(gh_out, "a", encoding="utf-8") as fp:
+                fp.write("html_ready=true\n")
 
     if in_notebook:
         from IPython.display import clear_output, display, HTML
         clear_output(wait=True)
         display(HTML(html_body))
     else:
-        print(f"✅ Stand {pd.Timestamp(active_res['last_date']).strftime('%d.%m.%Y')} | Close: {_eur_de(active_res['last_close'], 2)} | Signal: {active_res['action_now']} | Kerze heute entfernt: {dropped_live}")
+        print(f"✅ Stand {pd.Timestamp(active_res['last_date']).strftime('%d.%m.%Y')} | Close: {_eur_de(active_res['last_close'], 2)} | Signal: {'GESPERRT, rechnerisch ' if _signal_gesperrt() else ''}{active_res['action_now']} | Kerze heute entfernt: {dropped_live}")
         for lbl, r_obj, _ in all_results:
             s = r_obj["stats"]
             print(f"  {lbl:42s} | {_eur_de(s['end_eur'], 0):>11s} | CAGR {_pct_de(s['cagr_pct'], 1):>6s} | MaxDD {_pct_de(s['max_dd_pct'], 1):>7s} | Calmar {_fmt_de(s['calmar'], 2):>5s} | Sharpe {_fmt_de(s['sharpe'], 2):>5s} | Tr {s['trades']:2d}")
 
-    send_ntfy_alert(active_res, m, check_label)
+    if historisch:
+        print("ℹ️ Historischer Lauf (END_DATUM gesetzt): kein Push.")
+    else:
+        send_ntfy_alert(active_res, m, check_label)
     return {"active": active_res, "all": all_results, "data": m}
 
 
