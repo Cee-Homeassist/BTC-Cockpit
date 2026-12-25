@@ -1,0 +1,68 @@
+name: Bitcoin Push Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  push-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Eine Testnachricht senden
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          topic = os.environ.get('NTFY_TOPIC', '').strip()
+          ntfy_token = os.environ.get('NTFY_TOKEN', '').strip()
+          token = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
+          chat = os.environ.get('TELEGRAM_CHAT_ID', '').strip()
+          message = 'TEST Bitcoin-Cockpit: Nur eine Testnachricht, kein Kauf- oder Verkaufssignal.'
+          attempted = 0
+          failures = 0
+
+          if token and chat:
+              attempted += 1
+              try:
+                  body = json.dumps({'chat_id': chat, 'text': message}).encode('utf-8')
+                  request = urllib.request.Request('https://api.telegram.org/bot' + token + '/sendMessage', data=body, headers={'Content-Type': 'application/json'})
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      result = json.load(response)
+                  if not result.get('ok'):
+                      raise RuntimeError('Telegram hat die Zustellung nicht bestaetigt')
+                  print('Telegram: Testnachricht angenommen.')
+              except Exception as exc:
+                  failures += 1
+                  print('Telegram: Fehler (' + type(exc).__name__ + ').')
+          else:
+              print('Telegram: nicht vollstaendig konfiguriert, uebersprungen.')
+
+          if topic:
+              attempted += 1
+              try:
+                  headers = {'Title': 'Bitcoin Cockpit Test'}
+                  if ntfy_token:
+                      headers['Authorization'] = 'Bearer ' + ntfy_token
+                  request = urllib.request.Request('https://ntfy.sh/' + topic, data=message.encode('utf-8'), headers=headers)
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      if not 200 <= response.status < 300:
+                          raise RuntimeError('ntfy hat die Zustellung nicht bestaetigt')
+                  print('ntfy: Testnachricht angenommen.')
+              except Exception as exc:
+                  failures += 1
+                  print('ntfy: Fehler (' + type(exc).__name__ + ').')
+          else:
+              print('ntfy: nicht konfiguriert, uebersprungen.')
+
+          if not attempted:
+              raise SystemExit('Kein Push-Kanal konfiguriert; Test nicht durchgefuehrt.')
+          if failures:
+              raise SystemExit('Mindestens ein konfigurierter Kanal ist fehlgeschlagen.')
+          PY
